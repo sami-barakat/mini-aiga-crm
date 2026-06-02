@@ -15,9 +15,29 @@ Paste an email or meeting note → the AI identifies the right record → it pro
 ## Architecture — KEEP THESE SEPARATE
 The logic is the valuable part that would survive into a real product; the UI and data layer are demo scaffolding that would later be swapped. So isolate them:
 
-- **`agent.py`** — the brain. All prompts and all functions that call Claude (match a record, propose an update, detect duplicates, answer queries). **No UI code here.**
-- **`app.py`** — the Streamlit UI only. Tabs, buttons, displaying tables and before/after cards. It calls functions from `agent.py`.
-- **`data.py`** — loads the CSVs into Streamlit session state and saves edits back. This is the "data layer." In a real product this gets replaced by Airtable, so keep it isolated and small.
+- **`agent.py`** — the brain. All prompts and all functions that call Claude (match a record, propose an update, detect duplicates, answer queries). **No UI code here.** Receives DataFrames + the stage_history dict from `app.py`; returns plain dicts. Does not know whether the data is backed by SQLite, Airtable, or anything else.
+- **`app.py`** — the Streamlit UI only. Tabs, buttons, displaying tables and before/after cards. It calls functions from `agent.py` and writes mutations through the `DataStore`.
+- **`data.py`** — the data layer, structured as a backend-agnostic `DataStore` interface (abstract base class) with a concrete `SQLiteDataStore` implementation today. There is a clearly-commented placeholder for `AirtableDataStore` — every method signature on `DataStore` takes/returns plain Python types or pandas DataFrames, so a real backend can drop in without touching `app.py` or `agent.py`.
+
+### Data layer contract (the only thing the rest of the app sees)
+- **`open_store() -> DataStore`** returns the configured store (today: `SQLiteDataStore` at `crm.sqlite` in the project root).
+- **Reads** (all called from `_ensure_state` at the top of every Streamlit rerun, so the UI is always fresh and there is no in-memory cache to keep in sync):
+  - `get_origination() -> DataFrame` (indexed by row id, columns match the CSV headers, empty cells as `""`).
+  - `get_fundraising() -> DataFrame` (same shape rules).
+  - `get_audit_log() -> list[dict]` (entries shaped exactly like the old in-memory list).
+  - `get_stage_history() -> dict[(record_type, record_name) -> list[{status, date}]]`.
+- **Writes** (the only mutation points in `app.py`):
+  - `update_record(record_type, record_name, field_updates)` — updates the FIRST matching row by id ASC. Preserves the pre-existing "first match wins" behavior for fundraising LPs that have multiple rows.
+  - `append_stage_history(record_type, record_name, status, date_iso)`.
+  - `append_audit_log(entry)`.
+  - `merge_records(record_type, keep_id, drop_id, merged_fields)` — takes ids (not names) because two rows can share a name; de-dup is how multi-row LPs get cleaned up.
+- **Lifecycle:**
+  - First run on an empty DB seeds from `origination_sample.csv` + `fundraising_sample.csv` and seeds `stage_history` (deep multi-step histories for 4 origination + 3 fundraising records; single starter entry for everything else).
+  - **Sidebar Reset** calls `store.reset_and_seed()` — wipes all tables and re-seeds.
+  - **CSVs are the immutable seed source.** They are never written to by the app. To start completely fresh: `rm crm.sqlite` and restart.
+
+### Source of truth
+The **database is authoritative.** The DataFrames in `st.session_state["origination"]` / `st.session_state["fundraising"]` are computed from the store at the top of every Streamlit rerun. The Approve / Merge / Mark-as-sent flows write to the DB then `st.rerun()`; the next rerun re-reads, the UI shows fresh data. There is no dual-write — the in-memory DataFrames are never mutated in place anymore.
 
 ## Data files & schema
 - **`origination_sample.csv`** (developers; one row = one company). Columns: `Organization Name, Lead, Current Status, Sector, Last Contact Date, Follow Up Date, Contact Name, Contact Email, Location HQ, Notes`
@@ -59,15 +79,15 @@ When I ask for a feature: implement it the simplest way that works, put any AI/l
 ## Stage history + analytics (F-O-5, F-F-5)
 Every status change must be timestamped and retained so we can answer questions like "average time from Lead Pipeline to IC1" and "IC1 → IC2 conversion rate."
 
-- **Storage:** `st.session_state["stage_history"]` — a dict keyed by `(record_type, record_name)`; each value is a chronological list of `{"status": str, "date": "YYYY-MM-DD"}`. NOT stored in DataFrame cells.
+- **Storage:** lives in the `stage_history` table in `crm.sqlite`. The UI reads it via `store.get_stage_history()` which returns a dict keyed by `(record_type, record_name)` -> chronological list of `{"status": str, "date": "YYYY-MM-DD"}` — same shape the rest of the app already expects. NOT stored in DataFrame cells.
 - **Invariant:** the last entry's status always equals the record's current `Current Status` / `Status - Fund II`. Seeder enforces it; `_apply_proposal` preserves it.
-- **The only mutation point:** when an approved proposal changes a record's status, `_apply_proposal` appends one entry to `stage_history[(record_type, name)]`.
+- **The only mutation point:** when an approved proposal changes a record's status, `_apply_proposal` calls `store.append_stage_history(record_type, name, new_status, today_iso)`.
 - **Analytics live in `agent.py`** and are pure pandas — no Claude calls. The exact pipeline math shouldn't depend on an LLM:
   - `avg_days_per_stage(history, table_type)` → `{stage: avg_days}` (closed durations only; the currently-active last entry doesn't contribute).
   - `stage_conversion_rates(history, table_type)` → list of `{from_stage, to_stage, reached_from, reached_to, rate}` for each adjacent pair in the linear pipeline.
   - `avg_days_between(history, table_type, from_stage, to_stage)` → `{avg_days, sample_size}`.
 - **Linear pipelines** in `agent.py` (`ORIGINATION_PIPELINE`, `FUNDRAISING_PIPELINE`) define adjacency for conversion rates. Terminal/exit statuses (Aiga Pass, Developer Pass, Passed/*, Unresponsive, Non-Target, DO NOT CONTACT) are excluded — outcomes, not pipeline steps.
-- **Demo seed:** 4 origination + 3 fundraising records get rich multi-step histories (see `DEEP_SEED_ORIGINATION` / `DEEP_SEED_FUNDRAISING` in `app.py`); every other row gets a single starter entry from current state. Reset re-seeds.
+- **Demo seed:** 4 origination + 3 fundraising records get rich multi-step histories (see `DEEP_SEED_ORIGINATION` / `DEEP_SEED_FUNDRAISING` in `data.py`); every other row gets a single starter entry from current state. Reset re-seeds.
 - **Pipeline Analytics tab:** domain picker, headline `st.metric`s, bar chart of avg time-in-stage (pipeline-ordered), conversion-rate table, stage-transition explorer (any two stages), per-record timeline.
 
 ## Daily Digest (UC-X-03 / F-X-6)

@@ -22,100 +22,30 @@ FOLLOWUP_COL = "Follow Up Date"
 NOTES_COL = "Notes"
 
 
-# --- Stage-history seed data ----------------------------------------------
-# Sample multi-step histories so the Pipeline Analytics view isn't empty at
-# demo time. The LAST entry of each list must equal the row's current status
-# (the invariant _apply_proposal preserves). Every other row gets a single
-# starter entry inferred from current state.
-
-DEEP_SEED_ORIGINATION: dict[str, list[tuple[str, str]]] = {
-    "BluEarth Renewables": [
-        ("Lead Pipeline", "2026-03-20"),
-        ("Heads Up",      "2026-04-22"),
-        ("IC1",           "2026-05-10"),
-    ],
-    "Cascade Wind Partners": [
-        ("Lead Pipeline", "2026-02-25"),
-        ("Heads Up",      "2026-03-25"),
-        ("IC1",           "2026-04-25"),
-        ("IC2",           "2026-05-25"),
-    ],
-    "Sunwave Power": [
-        ("Pending Response", "2026-04-15"),
-        ("Screening",        "2026-05-01"),
-        ("Lead Pipeline",    "2026-05-18"),
-    ],
-    "EVolve Mobility": [
-        ("Screening",      "2025-11-05"),
-        ("IC1",            "2025-12-10"),
-        ("Developer Pass", "2026-01-20"),
-    ],
-}
-
-DEEP_SEED_FUNDRAISING: dict[str, list[tuple[str, str]]] = {
-    "Maple Family Office": [
-        ("Initial Contact – Shared Teaser Deck", "2026-02-15"),
-        ("Initial Contact – Shared Both Decks",  "2026-03-05"),
-        ("Scheduled Initial Meeting",            "2026-04-01"),
-        ("2nd+ Meeting",                         "2026-04-25"),
-        ("RFP Process/Submitted",                "2026-05-22"),
-    ],
-    "Cornerstone Endowment": [
-        ("Initial Contact – Shared Teaser Deck", "2025-11-20"),
-        ("Scheduled Initial Meeting",            "2025-12-15"),
-        ("2nd+ Meeting",                         "2026-01-20"),
-        ("Passed/Follow Up 2nd Close",           "2026-02-10"),
-    ],
-    "Summit Pension": [
-        ("Initial Contact – Shared Teaser Deck", "2025-10-15"),
-        ("Scheduled Initial Meeting",            "2025-11-10"),
-        ("Passed/Reconnect Fund III",            "2025-12-05"),
-    ],
-}
-
-
-def _seed_stage_history() -> dict[tuple[str, str], list[dict[str, str]]]:
-    """Build initial stage_history from current DataFrames + deep seed rows."""
-    today_iso = datetime.now().date().isoformat()
-    history: dict[tuple[str, str], list[dict[str, str]]] = {}
-
-    for _, row in st.session_state["origination"].iterrows():
-        name = str(row[ORIG_NAME_COL])
-        if name in DEEP_SEED_ORIGINATION:
-            history[("origination", name)] = [
-                {"status": s, "date": d} for s, d in DEEP_SEED_ORIGINATION[name]
-            ]
-        else:
-            seed_date = str(row[ORIG_LAST_CONTACT_COL]).strip() or today_iso
-            history[("origination", name)] = [
-                {"status": str(row[ORIG_STATUS_COL]), "date": seed_date}
-            ]
-
-    for _, row in st.session_state["fundraising"].iterrows():
-        name = str(row[FUND_NAME_COL])
-        # Fundraising has multi-contact rows under the same LP — dedupe by name
-        if ("fundraising", name) in history:
-            continue
-        if name in DEEP_SEED_FUNDRAISING:
-            history[("fundraising", name)] = [
-                {"status": s, "date": d} for s, d in DEEP_SEED_FUNDRAISING[name]
-            ]
-        else:
-            seed_date = str(row[FUND_LAST_CONTACT_COL]).strip() or today_iso
-            history[("fundraising", name)] = [
-                {"status": str(row[FUND_STATUS_COL]), "date": seed_date}
-            ]
-
-    return history
-
-
 def _ensure_state() -> None:
-    data.load_csvs_into_session()
+    """Open the store once per session; re-read authoritative state every rerun.
+
+    The DataFrames + audit log + stage history live in SQLite — they're
+    refreshed at the top of every rerun so the UI always sees fresh data and
+    there's no dual-write surface to keep in sync. Ephemeral UI state
+    (pending proposals, dedup candidates, drafts in progress) uses setdefault
+    so it survives reruns until explicitly cleared.
+    """
+    if "store" not in st.session_state:
+        st.session_state["store"] = data.open_store()
+    store = st.session_state["store"]
+    st.session_state["origination"] = store.get_origination()
+    st.session_state["fundraising"] = store.get_fundraising()
+    st.session_state["audit_log"] = store.get_audit_log()
+    st.session_state["stage_history"] = store.get_stage_history()
+
     st.session_state.setdefault("pending_proposal", None)
-    st.session_state.setdefault("audit_log", [])
     st.session_state.setdefault("dedup_candidates", {"origination": [], "fundraising": []})
-    if "stage_history" not in st.session_state:
-        st.session_state["stage_history"] = _seed_stage_history()
+    st.session_state.setdefault("current_draft", None)
+    st.session_state.setdefault("current_brief", None)
+    st.session_state.setdefault("digest_result", None)
+    st.session_state.setdefault("query_result", None)
+    st.session_state.setdefault("query_question", "")
 
 
 def _find_row_index(df: pd.DataFrame, name_col: str, name: str) -> int | None:
@@ -131,7 +61,10 @@ def _append_note(existing: str, new_note: str) -> str:
 
 
 def _apply_proposal(proposal: dict[str, Any]) -> dict[str, Any] | None:
-    """Mutate the right session-state DataFrame; return a changes dict for audit."""
+    """Compute the change set against the current DataFrame, then write it
+    through the DataStore. The in-memory DataFrame is NOT mutated here — the
+    next rerun re-reads it from the store. Returns the changes dict for audit.
+    """
     record_type = proposal.get("record_type")
     name = proposal.get("matched_record")
     if record_type == "origination":
@@ -157,42 +90,41 @@ def _apply_proposal(proposal: dict[str, Any]) -> dict[str, Any] | None:
 
     today_iso = datetime.now().date().isoformat()
     changes: dict[str, dict[str, Any]] = {}
+    field_updates: dict[str, str] = {}
+    status_changed = False
 
-    # Status
     new_status = proposal.get("proposed_status")
     if new_status:
         before = df.at[idx, status_col]
         if before != new_status:
-            df.at[idx, status_col] = new_status
+            field_updates[status_col] = new_status
             changes[status_col] = {"before": before, "after": new_status}
-            # Stage history: append only when the status actually changed.
-            history_key = (record_type, name)
-            st.session_state["stage_history"].setdefault(history_key, [])
-            st.session_state["stage_history"][history_key].append(
-                {"status": new_status, "date": today_iso}
-            )
+            status_changed = True
 
-    # Follow-up date
     new_followup = proposal.get("proposed_followup_date")
     if new_followup:
         before = df.at[idx, FOLLOWUP_COL]
         if before != new_followup:
-            df.at[idx, FOLLOWUP_COL] = new_followup
+            field_updates[FOLLOWUP_COL] = new_followup
             changes[FOLLOWUP_COL] = {"before": before, "after": new_followup}
 
-    # Last contact (always bumped to today on approval)
     before_lc = df.at[idx, last_contact_col]
     if before_lc != today_iso:
-        df.at[idx, last_contact_col] = today_iso
+        field_updates[last_contact_col] = today_iso
         changes[last_contact_col] = {"before": before_lc, "after": today_iso}
 
-    # Note
     new_note = proposal.get("proposed_note")
     if new_note:
         before_notes = df.at[idx, NOTES_COL]
         after_notes = _append_note(before_notes, new_note)
-        df.at[idx, NOTES_COL] = after_notes
+        field_updates[NOTES_COL] = after_notes
         changes[NOTES_COL] = {"before": before_notes, "after": after_notes}
+
+    store = st.session_state["store"]
+    if field_updates:
+        store.update_record(record_type, name, field_updates)
+    if status_changed:
+        store.append_stage_history(record_type, name, new_status, today_iso)
 
     return {"record_key": name, "changes": changes}
 
@@ -331,7 +263,7 @@ def _render_agent_tab() -> None:
             if applied is None:
                 st.error("Could not apply — record not found.")
             else:
-                st.session_state["audit_log"].append(
+                st.session_state["store"].append_audit_log(
                     {
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
                         "input_text": pending["input_text"],
@@ -800,6 +732,8 @@ def _later_date(a: str, b: str) -> str:
 def _merge_rows(
     table_type: str, idx_keep: int, idx_drop: int
 ) -> dict[str, Any]:
+    """Compute merged Notes + later dates, then write the merge through the
+    DataStore. idx_keep / idx_drop are SQLite ids (DataFrame index values)."""
     cfg = DEDUP_TABLE_CONFIG[table_type]
     df = st.session_state[cfg["session_key"]]
     keep_row = df.loc[idx_keep].copy()
@@ -810,7 +744,8 @@ def _merge_rows(
         "dropped": drop_row.to_dict(),
     }
 
-    # Merge notes
+    merged_fields: dict[str, str] = {}
+
     notes_keep = (keep_row[NOTES_COL] or "").strip()
     notes_drop = (drop_row[NOTES_COL] or "").strip()
     if notes_drop and notes_drop != notes_keep:
@@ -819,26 +754,25 @@ def _merge_rows(
             if notes_keep
             else f"[merged from \"{drop_row[cfg['name_col']]}\"]: {notes_drop}"
         )
-        df.at[idx_keep, NOTES_COL] = merged_notes
+        merged_fields[NOTES_COL] = merged_notes
 
-    # Take more-recent dates
-    df.at[idx_keep, cfg["last_contact_col"]] = _later_date(
-        str(keep_row[cfg["last_contact_col"]]), str(drop_row[cfg["last_contact_col"]])
+    merged_fields[cfg["last_contact_col"]] = _later_date(
+        str(keep_row[cfg["last_contact_col"]]),
+        str(drop_row[cfg["last_contact_col"]]),
     )
-    df.at[idx_keep, FOLLOWUP_COL] = _later_date(
+    merged_fields[FOLLOWUP_COL] = _later_date(
         str(keep_row[FOLLOWUP_COL]), str(drop_row[FOLLOWUP_COL])
     )
 
-    # Drop the duplicate row
-    st.session_state[cfg["session_key"]] = df.drop(index=idx_drop).reset_index(drop=True)
+    st.session_state["store"].merge_records(
+        table_type, int(idx_keep), int(idx_drop), merged_fields
+    )
 
     return {
         "record_key": str(keep_row[cfg["name_col"]]),
         "dropped_name": str(drop_row[cfg["name_col"]]),
         "before": before_snapshot,
-        "after_notes": str(df.at[idx_keep, NOTES_COL])
-        if idx_keep in df.index
-        else None,
+        "after_notes": merged_fields.get(NOTES_COL, str(keep_row[NOTES_COL])),
     }
 
 
@@ -936,7 +870,7 @@ def _render_candidate_card(
                 type="primary",
             ):
                 result = _merge_rows(table_type, canonical_idx, drop_idx)
-                st.session_state["audit_log"].append(
+                st.session_state["store"].append_audit_log(
                     {
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
                         "input_text": (
@@ -1071,7 +1005,10 @@ def _render_prep_tab() -> None:
 def _send_draft(
     record_type: str, record_name: str, subject: str, edited_body: str
 ) -> dict[str, Any] | None:
-    """Mark a draft as sent: append note, bump Last Contact, audit. No status change."""
+    """Mark a draft as sent: append note, bump Last Contact, audit. No status change.
+
+    Writes go through the DataStore — the in-memory DataFrame is not mutated.
+    """
     if record_type == "origination":
         df = st.session_state["origination"]
         name_col = ORIG_NAME_COL
@@ -1094,12 +1031,15 @@ def _send_draft(
 
     before_notes = df.at[idx, NOTES_COL]
     after_notes = _append_note(before_notes, note_line)
-    df.at[idx, NOTES_COL] = after_notes
-
     before_lc = df.at[idx, last_contact_col]
-    df.at[idx, last_contact_col] = today_iso
 
-    st.session_state["audit_log"].append(
+    store = st.session_state["store"]
+    store.update_record(
+        record_type,
+        record_name,
+        {NOTES_COL: after_notes, last_contact_col: today_iso},
+    )
+    store.append_audit_log(
         {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "input_text": f"Drafted + sent email to {record_name} (subject: {subject})",
@@ -1261,16 +1201,15 @@ def _render_sidebar() -> None:
             f"Fundraising: **{fund_count}** rows · "
             f"Audit: **{audit_count}** entries"
         )
-        if st.button("Reset demo data", help="Reload both CSVs from disk and clear in-session state"):
-            data.reset_session_data()
+        if st.button("Reset demo data", help="Wipe DB tables and re-seed from CSVs"):
+            st.session_state["store"].reset_and_seed()
+            # Clear ephemeral UI state; the next rerun re-reads everything else.
             st.session_state["pending_proposal"] = None
-            st.session_state["audit_log"] = []
             st.session_state["dedup_candidates"] = {"origination": [], "fundraising": []}
             st.session_state["query_result"] = None
             st.session_state["digest_result"] = None
             st.session_state["current_draft"] = None
             st.session_state["current_brief"] = None
-            st.session_state["stage_history"] = _seed_stage_history()
             st.success("Reset complete.")
             st.rerun()
 
