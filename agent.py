@@ -60,9 +60,13 @@ def _format_origination(df: pd.DataFrame) -> str:
     rows = []
     for _, r in df.iterrows():
         rows.append(
-            f"- {r['Organization Name']} | status={r['Current Status']} | "
+            f"- {r['Organization Name']} | lead={r['Lead']} | "
+            f"status={r['Current Status']} | sector={r['Sector']} | "
             f"contact={r['Contact Name']} <{r['Contact Email']}> | "
-            f"last_contact={r['Last Contact Date']}"
+            f"hq={r['Location HQ']} | "
+            f"last_contact={r['Last Contact Date']} | "
+            f"follow_up={r['Follow Up Date']} | "
+            f"notes={r['Notes']}"
         )
     return "\n".join(rows)
 
@@ -72,8 +76,12 @@ def _format_fundraising(df: pd.DataFrame) -> str:
     for _, r in df.iterrows():
         rows.append(
             f"- {r['LP']} | contact={r['Contact']} ({r['Contact Title']}) "
-            f"<{r['Contact Email']}> | status={r['Status - Fund II']} | "
-            f"last_contact={r['Last Contact']}"
+            f"<{r['Contact Email']}> | lead={r['Lead']} | tier={r['Tier']} | "
+            f"firm_cat={r['Firm Cat.']} | status={r['Status - Fund II']} | "
+            f"consultant={r['Consultant']} | "
+            f"last_contact={r['Last Contact']} | "
+            f"follow_up={r['Follow Up Date']} | "
+            f"notes={r['Notes']}"
         )
     return "\n".join(rows)
 
