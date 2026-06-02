@@ -665,7 +665,7 @@ def _render_digest_tab() -> None:
         lead_choice = st.selectbox("Scope", options=leads, key="digest_lead")
     with cols[1]:
         threshold = st.slider(
-            "Tier-1 stale threshold (days)", min_value=14, max_value=180, value=60, step=7
+            "Tier-1 stale threshold (days)", min_value=7, max_value=180, value=60, step=1
         )
     with cols[2]:
         st.write("")
