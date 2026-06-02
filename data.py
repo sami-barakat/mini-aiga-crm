@@ -23,3 +23,9 @@ def load_csvs_into_session() -> None:
 def save_csvs() -> None:
     st.session_state["origination"].to_csv(ORIGINATION_CSV, index=False)
     st.session_state["fundraising"].to_csv(FUNDRAISING_CSV, index=False)
+
+
+def reset_session_data() -> None:
+    """Force-reload both CSVs from disk into session state."""
+    st.session_state["origination"] = pd.read_csv(ORIGINATION_CSV).fillna("")
+    st.session_state["fundraising"] = pd.read_csv(FUNDRAISING_CSV).fillna("")

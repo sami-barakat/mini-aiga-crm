@@ -614,10 +614,32 @@ def _render_dedup_tab() -> None:
         _render_candidate_card(table_type, position, candidate)
 
 
+def _render_sidebar() -> None:
+    with st.sidebar:
+        st.markdown("### Demo controls")
+        orig_count = len(st.session_state["origination"])
+        fund_count = len(st.session_state["fundraising"])
+        audit_count = len(st.session_state["audit_log"])
+        st.caption(
+            f"Origination: **{orig_count}** rows · "
+            f"Fundraising: **{fund_count}** rows · "
+            f"Audit: **{audit_count}** entries"
+        )
+        if st.button("Reset demo data", help="Reload both CSVs from disk and clear in-session state"):
+            data.reset_session_data()
+            st.session_state["pending_proposal"] = None
+            st.session_state["audit_log"] = []
+            st.session_state["dedup_candidates"] = {"origination": [], "fundraising": []}
+            st.session_state["query_result"] = None
+            st.success("Reset complete.")
+            st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="Mini Aiga CRM", layout="wide")
     st.title("Mini Aiga CRM")
     _ensure_state()
+    _render_sidebar()
 
     (
         origination_tab,
