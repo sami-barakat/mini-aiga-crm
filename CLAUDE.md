@@ -1,0 +1,66 @@
+# Mini Aiga CRM — Project Context (CLAUDE.md)
+
+## What this is
+A working prototype of an AI-native CRM for a fund (Aiga Capital Partners). It is being built to **demo the core concept in an interview**, not to be a production system. It runs locally on sample CSV data. The point is to prove the central loop works end to end and that I can build it.
+
+## The demo must show (end to end)
+Paste an email or meeting note → the AI identifies the right record → it proposes a dated note + a status change → **a human approves** → the record updates → the change is logged.
+
+## Cardinal rules (do not violate)
+1. **Get one feature fully working before starting the next.** A rough app where the core loop runs beats a polished app with five half-built features.
+2. **Draft-only.** The AI never changes a record without a human clicking "Approve."
+3. **This is a demo, not production.** Do not add authentication, real integrations, hosting, or multi-user. Keep it simple.
+4. **Commit to git after each working feature** so we can always roll back.
+
+## Architecture — KEEP THESE SEPARATE
+The logic is the valuable part that would survive into a real product; the UI and data layer are demo scaffolding that would later be swapped. So isolate them:
+
+- **`agent.py`** — the brain. All prompts and all functions that call Claude (match a record, propose an update, detect duplicates, answer queries). **No UI code here.**
+- **`app.py`** — the Streamlit UI only. Tabs, buttons, displaying tables and before/after cards. It calls functions from `agent.py`.
+- **`data.py`** — loads the CSVs into Streamlit session state and saves edits back. This is the "data layer." In a real product this gets replaced by Airtable, so keep it isolated and small.
+
+## Data files & schema
+- **`origination_sample.csv`** (developers; one row = one company). Columns: `Organization Name, Lead, Current Status, Sector, Last Contact Date, Follow Up Date, Contact Name, Contact Email, Location HQ, Notes`
+- **`fundraising_sample.csv`** (investors/"LPs"; one row = one person, so a firm can appear on many rows). Columns: `LP, Contact, Contact Title, Lead, Tier, Firm Cat., Status - Fund II, Last Contact, Follow Up Date, Consultant, Contact Email, Notes`
+- **`sample_inbox.md`** — sample emails/meeting notes to paste into the agent for demos.
+
+## Canonical statuses (the AI must only propose these)
+- **Origination:** Pending Response, Screening, Lead Pipeline, Heads Up, IC1, IC2, IC3, IC4, PFO, Aiga Pass, Developer Pass, Unresponsive, Non-Target, DO NOT CONTACT, Closed Investment.
+- **Fundraising (Status - Fund II):** Initial Contact – Shared Teaser Deck, Initial Contact – Shared Both Decks, Scheduled Initial Meeting, 2nd+ Meeting, RFP Process/Submitted, IC Approval Received, Passed/No Follow Up, Passed/Follow Up 2nd Close, Passed/Follow Up 3rd Close, Passed/Follow Up 4th Close, Passed/Follow Up First Deal(s), Passed/Reconnect Fund III, Passed/RFP Process, Prev Pass/Following Up, Unresponsive/Multiple Attempts.
+
+## Tech & conventions
+- Python, **Streamlit**, pandas, the `anthropic` Python SDK.
+- Use the **current Claude Sonnet model** via the Anthropic Messages API (check docs.claude.com for the exact model string).
+- API key comes from the **`ANTHROPIC_API_KEY`** environment variable — never hard-code it.
+- Every Claude call should return **strict JSON**; wrap the API call and the JSON parsing in `try/except` so a bad response shows an error message instead of crashing.
+- Run with: `streamlit run app.py`.
+
+## Working style (for Claude Code)
+When I ask for a feature: implement it the simplest way that works, put any AI/logic in `agent.py`, keep `app.py` for UI only, and after building it tell me exactly how to test it.
+
+## TODO — phased
+
+### Phase 1 — Core (must work for the demo)
+- [ ] Load both CSVs into session state; show them in "Origination" and "Fundraising" tabs.
+- [ ] "Auto-Update Agent" tab: text box + Process button. Claude returns JSON: `matched_record` (org/LP name or "NEW"), `confidence` (0–1), `proposed_note` ("M/D/YY: summary"), `proposed_status` (or null), `proposed_followup_date` (YYYY-MM-DD or null), `reasoning` (one sentence).
+- [ ] Show a before/after card with Approve / Reject. Draft-only — nothing changes until Approve.
+- [ ] On Approve: append the note, update status/follow-up, and add an entry to an in-memory audit log (timestamp, input text, Claude output, what changed).
+- [ ] "Audit Log" tab showing every change.
+
+### Phase 2 — Stretch (only after Phase 1 fully works)
+- [ ] De-dup detector: scan a table for likely duplicate orgs/LPs (fuzzy name match + Claude to judge the close calls), propose merges, human confirms. *(This mirrors a name-standardization engine I built at SelectQuote.)*
+- [ ] "Ask the CRM": natural-language query box over both tables (e.g., "which Tier 1 LPs haven't been contacted in 60 days?").
+
+### Phase 3 — Polish (only if time)
+- [ ] Tidy the UI.
+- [ ] Autonomy toggle (draft vs. auto) to illustrate the SOW's autonomy-level concept.
+- [ ] Handle the "NEW"/unmatched-sender case by proposing a new record.
+
+## Out of scope — do NOT build
+- Real Gmail / Calendar / Drive integration, or any OAuth.
+- A real Airtable backend (sample CSVs only).
+- Hosting, scheduling, multi-user, security/compliance.
+- The close-probability model or the news monitor.
+
+## For the eventual production version (reference only — NOT now)
+The path from this prototype to the real system swaps the scaffolding, not the brain: the `data.py` CSV layer → Airtable; the pasted text → a real Gmail connection (needs Google Workspace access provisioned via Aiga's MSP, Altourage); plus server-side scheduling and hardened logging. The `agent.py` logic carries over largely unchanged.
