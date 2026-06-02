@@ -15,7 +15,7 @@ from typing import Any
 import anthropic
 import pandas as pd
 
-MODEL = "claude-sonnet-4-6"
+MODEL = "claude-haiku-4-5-20251001"
 MAX_TOKENS = 1024
 
 ORIGINATION_STATUSES = [
