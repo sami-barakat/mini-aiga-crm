@@ -296,6 +296,70 @@ Rules:
         return {"error": f"Unexpected error: {e}"}
 
 
+# --- Ask the CRM (natural-language query) ----------------------------------
+
+
+def answer_query(
+    question: str,
+    origination_df: pd.DataFrame,
+    fundraising_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """Answer a natural-language question over both tables.
+
+    Returns {answer, matched_rows:[{table, name, why}], reasoning} or {"error": ...}.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return {"error": "ANTHROPIC_API_KEY is not set in the environment."}
+
+    today = date.today()
+    system = f"""You are a read-only analyst over a fund's CRM. Today is {today.isoformat()}.
+
+Answer the user's question using ONLY the rows below. Respond with a single JSON object — no prose, no fences:
+
+{{
+  "answer": string,            // one to three sentences, plain English
+  "matched_rows": [            // rows that support the answer; empty list if none
+    {{
+      "table": "origination" | "fundraising",
+      "name": string,          // exact "Organization Name" or "LP" value
+      "why": string            // one short clause explaining why this row matches
+    }}
+  ],
+  "reasoning": string          // one sentence on how you interpreted the question
+}}
+
+Rules:
+- Do not invent rows. Every entry in matched_rows must correspond to a row below.
+- If the question is ambiguous, answer the most reasonable interpretation and state it in reasoning.
+- Date math is allowed — e.g., "not contacted in 60 days" means last_contact < {today.isoformat()} - 60 days.
+
+Origination records:
+{_format_origination(origination_df)}
+
+Fundraising records:
+{_format_fundraising(fundraising_df)}
+"""
+
+    try:
+        client = anthropic.Anthropic()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1024,
+            system=system,
+            messages=[{"role": "user", "content": question}],
+        )
+        raw_text = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+        return _parse_response(raw_text)
+    except json.JSONDecodeError as e:
+        return {"error": f"Claude did not return valid JSON: {e}"}
+    except anthropic.APIError as e:
+        return {"error": f"Anthropic API error: {e}"}
+    except Exception as e:
+        return {"error": f"Unexpected error: {e}"}
+
+
 if __name__ == "__main__":
     # Smoke test: load CSVs directly (bypassing Streamlit) and run one prompt.
     from pathlib import Path

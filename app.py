@@ -254,6 +254,116 @@ def _render_agent_tab() -> None:
             st.rerun()
 
 
+EXAMPLE_QUERIES = [
+    "Which Tier 1 LPs haven't been contacted in the last 60 days?",
+    "List origination deals currently in IC1 or IC2.",
+    "Which LPs has Albourne consulted on?",
+    "Show developers I (Rory) own that are past their follow-up date.",
+]
+
+
+def _render_query_tab() -> None:
+    st.subheader("Ask the CRM")
+    st.caption(
+        "Natural-language questions over both tables. Read-only — no records change."
+    )
+
+    if "query_result" not in st.session_state:
+        st.session_state["query_result"] = None
+    if "query_question" not in st.session_state:
+        st.session_state["query_question"] = ""
+
+    with st.expander("Example questions"):
+        for q in EXAMPLE_QUERIES:
+            if st.button(q, key=f"example_{hash(q)}"):
+                st.session_state["query_question"] = q
+
+    question = st.text_input(
+        "Your question",
+        value=st.session_state["query_question"],
+        key="query_input",
+    )
+
+    ask_col, clear_col, _ = st.columns([1, 1, 4])
+    with ask_col:
+        ask_clicked = st.button("Ask", type="primary", key="ask_btn")
+    with clear_col:
+        if st.button("Clear", key="clear_query"):
+            st.session_state["query_result"] = None
+            st.session_state["query_question"] = ""
+            st.rerun()
+
+    if ask_clicked:
+        if not question.strip():
+            st.warning("Type a question first.")
+        else:
+            with st.spinner("Asking Claude..."):
+                st.session_state["query_result"] = agent.answer_query(
+                    question,
+                    st.session_state["origination"],
+                    st.session_state["fundraising"],
+                )
+                st.session_state["query_question"] = question
+
+    result = st.session_state.get("query_result")
+    if not result:
+        return
+
+    st.divider()
+    if "error" in result:
+        st.error(result["error"])
+        return
+
+    st.markdown(f"**Answer:** {result.get('answer', '')}")
+    if result.get("reasoning"):
+        st.caption(f"Interpretation: {result['reasoning']}")
+
+    matched = result.get("matched_rows") or []
+    if not matched:
+        st.info("No matching records.")
+        return
+
+    rows = []
+    for m in matched:
+        table = m.get("table")
+        name = m.get("name")
+        why = m.get("why", "")
+        df = (
+            st.session_state["origination"]
+            if table == "origination"
+            else st.session_state["fundraising"]
+        )
+        name_col = ORIG_NAME_COL if table == "origination" else FUND_NAME_COL
+        idx = _find_row_index(df, name_col, name)
+        if idx is None:
+            rows.append({"Table": table, "Name": name, "Why": why, "Status": "(not found)"})
+            continue
+        row = df.loc[idx]
+        if table == "origination":
+            rows.append(
+                {
+                    "Table": "origination",
+                    "Name": name,
+                    "Status": row[ORIG_STATUS_COL],
+                    "Last Contact": row[ORIG_LAST_CONTACT_COL],
+                    "Follow Up": row[FOLLOWUP_COL],
+                    "Why": why,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "Table": "fundraising",
+                    "Name": name,
+                    "Status": row[FUND_STATUS_COL],
+                    "Last Contact": row[FUND_LAST_CONTACT_COL],
+                    "Follow Up": row[FOLLOWUP_COL],
+                    "Why": why,
+                }
+            )
+    st.dataframe(pd.DataFrame(rows), use_container_width=True)
+
+
 def _render_audit_tab() -> None:
     st.subheader("Audit Log")
     log = st.session_state.get("audit_log", [])
@@ -514,9 +624,17 @@ def main() -> None:
         fundraising_tab,
         agent_tab,
         dedup_tab,
+        query_tab,
         audit_tab,
     ) = st.tabs(
-        ["Origination", "Fundraising", "Auto-Update Agent", "De-dup", "Audit Log"]
+        [
+            "Origination",
+            "Fundraising",
+            "Auto-Update Agent",
+            "De-dup",
+            "Ask the CRM",
+            "Audit Log",
+        ]
     )
 
     with origination_tab:
@@ -532,6 +650,9 @@ def main() -> None:
 
     with dedup_tab:
         _render_dedup_tab()
+
+    with query_tab:
+        _render_query_tab()
 
     with audit_tab:
         _render_audit_tab()
