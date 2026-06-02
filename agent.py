@@ -832,6 +832,91 @@ Rules:
         return {"error": f"Unexpected error: {e}"}
 
 
+# --- 24-hour meeting prep brief (UC-X-04) ---------------------------------
+
+
+def generate_prep_brief(
+    record_type: str,
+    record_name: str,
+    orig_df: pd.DataFrame,
+    fund_df: pd.DataFrame,
+    stage_history: dict | None = None,
+    meeting_context: str | None = None,
+) -> dict[str, Any]:
+    """One-page brief for an upcoming meeting with one CRM contact.
+
+    Returns {
+        who_they_are,
+        current_status_summary,
+        recent_touchpoints: [{date, summary}],
+        open_asks: [str],
+        talking_points: [str],
+        risks_or_watchouts: [str],
+        reasoning
+    } or {"error": ...}.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return {"error": "ANTHROPIC_API_KEY is not set in the environment."}
+
+    record = _record_payload_for_draft(
+        record_type, record_name, orig_df, fund_df, stage_history
+    )
+    if record is None:
+        return {"error": f"No {record_type} record found for {record_name!r}."}
+
+    if meeting_context and meeting_context.strip():
+        context_clause = f"Meeting context: {meeting_context.strip()}"
+    else:
+        context_clause = "No specific meeting context was provided — assume a routine 30-minute check-in tomorrow."
+
+    system = f"""You are preparing a senior team member at Aiga Capital Partners for a meeting tomorrow with one CRM contact. Today is {date.today().isoformat()}.
+
+{context_clause}
+
+You will receive a JSON payload describing the record (status, notes, dates, contact, and possibly a stage_history list of past status changes). Write a tight, factual one-page brief. The reader needs to walk into the meeting feeling caught up.
+
+Respond with ONLY a single JSON object — no prose, no markdown fences:
+
+{{
+  "who_they_are": string,              // 2-3 sentences: firm or org, sector/tier, what they do, who the contact is
+  "current_status_summary": string,    // 1-2 sentences placing them in the pipeline today (status + context)
+  "recent_touchpoints": [               // up to 3, NEWEST FIRST. Sourced ONLY from stage_history entries and dated lines in notes. Do not invent.
+    {{ "date": "YYYY-MM-DD", "summary": string }}
+  ],
+  "open_asks": [string],               // questions or requests THEY raised that we owe a response on, sourced from notes. Empty list if none.
+  "talking_points": [string],          // 3-5 concrete things FOR THE AIGA TEAM MEMBER TO LEAD WITH, calibrated to their current status
+  "risks_or_watchouts": [string],      // anything to be careful of (e.g. "passed previously — don't oversell"). Empty list if none.
+  "reasoning": string                  // one sentence on how the brief was put together
+}}
+
+Rules:
+- Do NOT invent touchpoints, asks, or facts not in the payload. If the record is sparse (single-entry history, empty notes), say so honestly in current_status_summary and lean talking_points toward discovery questions.
+- Touchpoints come from stage_history + Notes only. Dates must match what's in the record.
+- Calibrate tone of talking_points to status: IC stages → momentum + specifics; Pending/Screening → discovery; Aiga Pass / Passed-* → preserve relationship, no re-pitch; Unresponsive → "respect their silence, offer one easy off-ramp."
+- Keep each list item to one short sentence."""
+
+    user = json.dumps(record, indent=2)
+
+    try:
+        client = anthropic.Anthropic()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1500,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+        raw_text = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+        return _parse_response(raw_text)
+    except json.JSONDecodeError as e:
+        return {"error": f"Claude did not return valid JSON: {e}"}
+    except anthropic.APIError as e:
+        return {"error": f"Anthropic API error: {e}"}
+    except Exception as e:
+        return {"error": f"Unexpected error: {e}"}
+
+
 if __name__ == "__main__":
     # Smoke test: load CSVs directly (bypassing Streamlit) and run one prompt.
     from pathlib import Path

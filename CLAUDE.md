@@ -86,6 +86,13 @@ Draft-only by default — same trust model as the core loop. Claude writes; the 
 - **Drafts tab:** domain + record picker, optional purpose nudge, Draft / Regenerate buttons. The body is shown in an editable `st.text_area` so the human can tweak before sending.
 - **"Mark as sent" is the approve step:** appends `"M/D/YY: Sent followup — <subject>"` to `Notes`, bumps `Last Contact` to today, adds an audit entry. Does NOT change `Current Status` / `Status - Fund II` and does NOT append to `stage_history` — drafting a reply doesn't move the pipeline. Status changes still go through the Auto-Update Agent.
 
+## 24-hour meeting prep brief (UC-X-04)
+One record → one Claude call → a structured one-page brief for a meeting tomorrow. Read-only — no mutations, no audit log entry.
+
+- **`agent.generate_prep_brief(record_type, record_name, orig_df, fund_df, stage_history=None, meeting_context=None)`** → `{who_they_are, current_status_summary, recent_touchpoints:[{date, summary}], open_asks:[str], talking_points:[str], risks_or_watchouts:[str], reasoning}` or `{"error": ...}`. Reuses `_record_payload_for_draft` to assemble the record payload (status, notes, dates, contact, stage_history).
+- **No-fabrication rule:** the prompt forbids inventing touchpoints or asks — they must come from `stage_history` entries or dated lines in `Notes`. Sparse records get an honest "limited history" statement and discovery-oriented talking points.
+- **Meeting Prep tab UI:** domain + record picker, optional meeting-context input, Generate button. Renders the brief as a single bordered card with one heading per section so it scans like a one-pager.
+
 ## Out of scope — do NOT build
 - Real Gmail / Calendar / Drive integration, or any OAuth.
 - A real Airtable backend (sample CSVs only).

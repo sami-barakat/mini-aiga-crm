@@ -963,6 +963,111 @@ def _render_candidate_card(
                 st.rerun()
 
 
+def _render_prep_tab() -> None:
+    st.subheader("Meeting Prep Brief")
+    st.caption(
+        "One-page brief for a meeting tomorrow. Touchpoints come only from "
+        "stage history and notes — Claude does not invent facts."
+    )
+
+    st.session_state.setdefault("current_brief", None)
+
+    record_type = st.radio(
+        "Domain",
+        options=["origination", "fundraising"],
+        horizontal=True,
+        format_func=lambda v: "Origination" if v == "origination" else "Fundraising",
+        key="prep_domain",
+    )
+    if record_type == "origination":
+        record_names = sorted(st.session_state["origination"][ORIG_NAME_COL].unique().tolist())
+    else:
+        record_names = sorted(st.session_state["fundraising"][FUND_NAME_COL].unique().tolist())
+
+    record_name = st.selectbox("Record", options=record_names, key="prep_record")
+    meeting_context = st.text_input(
+        "Meeting context (optional)",
+        placeholder="e.g. 30 min Zoom tomorrow 10am · in-person at their office · IC2 readout",
+        key="prep_context",
+    )
+
+    if st.button("Generate brief", type="primary", key="prep_generate_btn"):
+        with st.spinner("Claude is drafting the brief..."):
+            result = agent.generate_prep_brief(
+                record_type=record_type,
+                record_name=record_name,
+                orig_df=st.session_state["origination"],
+                fund_df=st.session_state["fundraising"],
+                stage_history=st.session_state["stage_history"],
+                meeting_context=meeting_context or None,
+            )
+        st.session_state["current_brief"] = {
+            "record_type": record_type,
+            "record_name": record_name,
+            "meeting_context": meeting_context,
+            "claude_output": result,
+        }
+
+    brief_state = st.session_state.get("current_brief")
+    if not brief_state:
+        st.info("Pick a record and click Generate brief.")
+        return
+
+    st.divider()
+    brief = brief_state["claude_output"]
+    if "error" in brief:
+        st.error(brief["error"])
+        return
+
+    with st.container(border=True):
+        st.markdown(f"### {brief_state['record_name']}")
+        if brief_state["meeting_context"]:
+            st.caption(f"Meeting: {brief_state['meeting_context']}")
+
+        st.markdown("**Who they are**")
+        st.write(brief.get("who_they_are", ""))
+
+        st.markdown("**Current status**")
+        st.write(brief.get("current_status_summary", ""))
+
+        st.markdown("**Recent touchpoints**")
+        touchpoints = brief.get("recent_touchpoints") or []
+        if touchpoints:
+            for tp in touchpoints:
+                st.markdown(f"- **{tp.get('date', '—')}** — {tp.get('summary', '')}")
+        else:
+            st.caption("No touchpoints on record.")
+
+        st.markdown("**Open asks**")
+        asks = brief.get("open_asks") or []
+        if asks:
+            for a in asks:
+                st.markdown(f"- {a}")
+        else:
+            st.caption("None.")
+
+        st.markdown("**Suggested talking points**")
+        points = brief.get("talking_points") or []
+        if points:
+            for i, p in enumerate(points, 1):
+                st.markdown(f"{i}. {p}")
+        else:
+            st.caption("None proposed.")
+
+        watchouts = brief.get("risks_or_watchouts") or []
+        if watchouts:
+            st.markdown("**Watchouts**")
+            for w in watchouts:
+                st.markdown(f"- {w}")
+
+        st.divider()
+        st.caption(f"_How this was put together:_ {brief.get('reasoning', '')}")
+
+    if st.button("Clear brief", key="prep_clear_btn"):
+        st.session_state["current_brief"] = None
+        st.rerun()
+
+
 def _send_draft(
     record_type: str, record_name: str, subject: str, edited_body: str
 ) -> dict[str, Any] | None:
@@ -1164,6 +1269,7 @@ def _render_sidebar() -> None:
             st.session_state["query_result"] = None
             st.session_state["digest_result"] = None
             st.session_state["current_draft"] = None
+            st.session_state["current_brief"] = None
             st.session_state["stage_history"] = _seed_stage_history()
             st.success("Reset complete.")
             st.rerun()
@@ -1180,6 +1286,7 @@ def main() -> None:
         fundraising_tab,
         agent_tab,
         digest_tab,
+        prep_tab,
         drafts_tab,
         dedup_tab,
         analytics_tab,
@@ -1191,6 +1298,7 @@ def main() -> None:
             "Fundraising",
             "Auto-Update Agent",
             "Daily Digest",
+            "Meeting Prep",
             "Drafts",
             "De-dup",
             "Pipeline Analytics",
@@ -1212,6 +1320,9 @@ def main() -> None:
 
     with digest_tab:
         _render_digest_tab()
+
+    with prep_tab:
+        _render_prep_tab()
 
     with drafts_tab:
         _render_drafts_tab()
