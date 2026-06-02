@@ -694,6 +694,144 @@ Rules:
         return {"error": f"Unexpected error: {e}"}
 
 
+# --- Personalized follow-up drafting (UC-O-02 / UC-F-02) -------------------
+
+
+def _record_payload_for_draft(
+    record_type: str,
+    record_name: str,
+    orig_df: pd.DataFrame,
+    fund_df: pd.DataFrame,
+    stage_history: dict | None,
+) -> dict[str, Any] | None:
+    """Locate the row and assemble a flat dict for the drafting prompt."""
+    if record_type == "origination":
+        rows = orig_df.index[orig_df["Organization Name"] == record_name].tolist()
+        if not rows:
+            return None
+        r = orig_df.loc[rows[0]]
+        payload = {
+            "record_type": "origination",
+            "name": str(r["Organization Name"]),
+            "status": str(r["Current Status"]),
+            "lead_owner": str(r["Lead"]),
+            "sector": str(r["Sector"]),
+            "location_hq": str(r["Location HQ"]),
+            "contact_name": str(r["Contact Name"]),
+            "contact_email": str(r["Contact Email"]),
+            "last_contact": str(r["Last Contact Date"]),
+            "follow_up_date": str(r["Follow Up Date"]),
+            "notes": str(r["Notes"]),
+        }
+    elif record_type == "fundraising":
+        rows = fund_df.index[fund_df["LP"] == record_name].tolist()
+        if not rows:
+            return None
+        r = fund_df.loc[rows[0]]
+        payload = {
+            "record_type": "fundraising",
+            "name": str(r["LP"]),
+            "status": str(r["Status - Fund II"]),
+            "lead_owner": str(r["Lead"]),
+            "tier": str(r["Tier"]),
+            "firm_category": str(r["Firm Cat."]),
+            "consultant": str(r["Consultant"]),
+            "contact_name": str(r["Contact"]),
+            "contact_title": str(r["Contact Title"]),
+            "contact_email": str(r["Contact Email"]),
+            "last_contact": str(r["Last Contact"]),
+            "follow_up_date": str(r["Follow Up Date"]),
+            "notes": str(r["Notes"]),
+        }
+    else:
+        return None
+
+    if stage_history:
+        history_entries = stage_history.get((record_type, record_name), [])
+        if history_entries:
+            payload["stage_history"] = history_entries
+    return payload
+
+
+def draft_followup_email(
+    record_type: str,
+    record_name: str,
+    orig_df: pd.DataFrame,
+    fund_df: pd.DataFrame,
+    purpose: str | None = None,
+    stage_history: dict | None = None,
+) -> dict[str, Any]:
+    """Draft a personalized follow-up email for one record.
+
+    Returns {subject, body, recipient_name, recipient_email, tone, reasoning}
+    or {"error": ...}.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return {"error": "ANTHROPIC_API_KEY is not set in the environment."}
+
+    record = _record_payload_for_draft(
+        record_type, record_name, orig_df, fund_df, stage_history
+    )
+    if record is None:
+        return {"error": f"No {record_type} record found for {record_name!r}."}
+
+    purpose_clause = (
+        f"The Aiga team member wants the email to: {purpose.strip()}"
+        if purpose and purpose.strip()
+        else "The Aiga team member did not specify a purpose — infer one from the record's current status and recent notes."
+    )
+
+    system = f"""You are drafting a personalized follow-up email on behalf of an Aiga Capital Partners team member to a CRM contact. Today is {date.today().isoformat()}.
+
+{purpose_clause}
+
+Tone guidance (you pick what fits the status):
+- Pending Response / Screening / Initial Contact stages → discovery, relationship-building, warm.
+- Lead Pipeline / Heads Up → light progress nudge.
+- IC1-IC4 / 2nd+ Meeting / RFP → professional, momentum, specific next-step.
+- PFO / IC Approval Received → closing / celebratory.
+- Aiga Pass / Developer Pass / Passed/* → graceful "keep in touch" or warm re-engage; no pressure.
+- Unresponsive / Unresponsive/Multiple Attempts → short, light final ping; offer to step back.
+
+Respond with ONLY a single JSON object — no prose, no markdown fences:
+
+{{
+  "subject": string,                     // 4-9 words
+  "body": string,                        // 3-5 sentences, plain text, no greeting block or signature — just the email content
+  "recipient_name": string,              // first name only, taken from contact_name
+  "recipient_email": string,             // exact contact_email from the record
+  "tone": string,                        // one short phrase describing the tone you picked
+  "reasoning": string                    // one sentence on why this approach fits this record
+}}
+
+Rules:
+- Reference at least one specific detail from the record (status, notes, last_contact, or stage_history) so the email doesn't read generic.
+- Sign off the body with "Best," or "Thanks," — DO NOT include the sender's name or title.
+- Do NOT invent facts the record doesn't support (no fake meetings, no fake commitments).
+- If the status is DO NOT CONTACT or similar, set subject="(no email recommended)" and body="" and explain in reasoning."""
+
+    user = json.dumps(record, indent=2)
+
+    try:
+        client = anthropic.Anthropic()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1024,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+        raw_text = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+        return _parse_response(raw_text)
+    except json.JSONDecodeError as e:
+        return {"error": f"Claude did not return valid JSON: {e}"}
+    except anthropic.APIError as e:
+        return {"error": f"Anthropic API error: {e}"}
+    except Exception as e:
+        return {"error": f"Unexpected error: {e}"}
+
+
 if __name__ == "__main__":
     # Smoke test: load CSVs directly (bypassing Streamlit) and run one prompt.
     from pathlib import Path

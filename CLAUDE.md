@@ -79,6 +79,13 @@ Morning briefing for a Lead (or "All"): what's overdue, who's gone cold. Same pa
 - **Claude narration:** `generate_digest(lead_name, overdue, stale_tier1, today=None)` → `{headline, summary, action_items: [str]}` or `{"error": ...}`. The Claude prompt is locked down: "do not invent records; only reference names that appear in the input."
 - **Daily Digest tab UI:** scope dropdown (each unique `Lead` + "All"), stale-threshold slider (default 60 days), Generate button. Renders the headline, summary, and action items, then exposes the source rows in two collapsed expanders ("trust but verify").
 
+## Personalized follow-up drafting (UC-O-02 / UC-F-02)
+Draft-only by default — same trust model as the core loop. Claude writes; the human reviews and (optionally) edits inline; the human commits.
+
+- **`agent.draft_followup_email(record_type, record_name, orig_df, fund_df, purpose=None, stage_history=None)`** → `{subject, body, recipient_name, recipient_email, tone, reasoning}` or `{"error": ...}`. Claude picks the tone from the record's status (Aiga Pass → warm wind-down; IC1-4 / 2nd+ Meeting → momentum; Passed/Reconnect → warm re-engage; etc.). The system prompt forbids inventing facts not in the record and requires referencing at least one specific detail.
+- **Drafts tab:** domain + record picker, optional purpose nudge, Draft / Regenerate buttons. The body is shown in an editable `st.text_area` so the human can tweak before sending.
+- **"Mark as sent" is the approve step:** appends `"M/D/YY: Sent followup — <subject>"` to `Notes`, bumps `Last Contact` to today, adds an audit entry. Does NOT change `Current Status` / `Status - Fund II` and does NOT append to `stage_history` — drafting a reply doesn't move the pipeline. Status changes still go through the Auto-Update Agent.
+
 ## Out of scope — do NOT build
 - Real Gmail / Calendar / Drive integration, or any OAuth.
 - A real Airtable backend (sample CSVs only).

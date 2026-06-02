@@ -963,6 +963,151 @@ def _render_candidate_card(
                 st.rerun()
 
 
+def _send_draft(
+    record_type: str, record_name: str, subject: str, edited_body: str
+) -> dict[str, Any] | None:
+    """Mark a draft as sent: append note, bump Last Contact, audit. No status change."""
+    if record_type == "origination":
+        df = st.session_state["origination"]
+        name_col = ORIG_NAME_COL
+        last_contact_col = ORIG_LAST_CONTACT_COL
+    elif record_type == "fundraising":
+        df = st.session_state["fundraising"]
+        name_col = FUND_NAME_COL
+        last_contact_col = FUND_LAST_CONTACT_COL
+    else:
+        return None
+
+    idx = _find_row_index(df, name_col, record_name)
+    if idx is None:
+        return None
+
+    today = datetime.now().date()
+    today_short = f"{today.month}/{today.day}/{today.strftime('%y')}"
+    today_iso = today.isoformat()
+    note_line = f"{today_short}: Sent followup — {subject}"
+
+    before_notes = df.at[idx, NOTES_COL]
+    after_notes = _append_note(before_notes, note_line)
+    df.at[idx, NOTES_COL] = after_notes
+
+    before_lc = df.at[idx, last_contact_col]
+    df.at[idx, last_contact_col] = today_iso
+
+    st.session_state["audit_log"].append(
+        {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "input_text": f"Drafted + sent email to {record_name} (subject: {subject})",
+            "claude_output": {"action": "draft_sent", "body": edited_body},
+            "record_key": record_name,
+            "changes": {
+                NOTES_COL: {"before": before_notes, "after": after_notes},
+                last_contact_col: {"before": before_lc, "after": today_iso},
+            },
+        }
+    )
+    return {"record_key": record_name}
+
+
+def _render_drafts_tab() -> None:
+    st.subheader("Drafts")
+    st.caption(
+        "Claude drafts a personalized follow-up using the record's status, "
+        "notes, and stage history. Nothing leaves the app — Mark as sent "
+        "records the action and bumps Last Contact."
+    )
+
+    st.session_state.setdefault("current_draft", None)
+
+    record_type = st.radio(
+        "Domain",
+        options=["origination", "fundraising"],
+        horizontal=True,
+        format_func=lambda v: "Origination" if v == "origination" else "Fundraising",
+        key="drafts_domain",
+    )
+    if record_type == "origination":
+        record_names = sorted(st.session_state["origination"][ORIG_NAME_COL].unique().tolist())
+    else:
+        record_names = sorted(st.session_state["fundraising"][FUND_NAME_COL].unique().tolist())
+
+    record_name = st.selectbox("Record", options=record_names, key="drafts_record")
+    purpose = st.text_input(
+        "Purpose (optional)",
+        placeholder="e.g. confirm IC2 timing · re-engage after silence · share updated model",
+        key="drafts_purpose",
+    )
+
+    draft_col, regen_col, _ = st.columns([1, 1, 4])
+    with draft_col:
+        draft_clicked = st.button("Draft email", type="primary", key="drafts_draft_btn")
+    with regen_col:
+        regen_clicked = st.button("Regenerate", key="drafts_regen_btn")
+
+    if draft_clicked or regen_clicked:
+        with st.spinner("Claude is drafting..."):
+            result = agent.draft_followup_email(
+                record_type=record_type,
+                record_name=record_name,
+                orig_df=st.session_state["origination"],
+                fund_df=st.session_state["fundraising"],
+                purpose=purpose or None,
+                stage_history=st.session_state["stage_history"],
+            )
+        st.session_state["current_draft"] = {
+            "record_type": record_type,
+            "record_name": record_name,
+            "purpose": purpose,
+            "claude_output": result,
+        }
+
+    draft = st.session_state.get("current_draft")
+    if not draft:
+        st.info("Pick a record and click Draft email.")
+        return
+
+    st.divider()
+    claude_output = draft["claude_output"]
+    if "error" in claude_output:
+        st.error(claude_output["error"])
+        return
+
+    subject = claude_output.get("subject", "")
+    body = claude_output.get("body", "")
+    recipient_name = claude_output.get("recipient_name", "")
+    recipient_email = claude_output.get("recipient_email", "")
+    tone = claude_output.get("tone", "")
+    reasoning = claude_output.get("reasoning", "")
+
+    with st.container(border=True):
+        st.markdown(f"**To:** {recipient_name} <{recipient_email}>")
+        st.markdown(f"**Subject:** {subject}")
+        edited_body = st.text_area(
+            "Body (edit before sending if you like)",
+            value=body,
+            height=220,
+            key=f"drafts_body_{draft['record_name']}",
+        )
+        st.caption(f"_Tone:_ {tone} · _{reasoning}_")
+
+    send_col, discard_col, _ = st.columns([1, 1, 4])
+    with send_col:
+        if st.button("Mark as sent", type="primary", key="drafts_send_btn"):
+            result = _send_draft(
+                draft["record_type"], draft["record_name"], subject, edited_body
+            )
+            if result is None:
+                st.error("Could not mark as sent — record not found.")
+            else:
+                st.session_state["current_draft"] = None
+                st.success(f"Recorded sent email to {result['record_key']}.")
+                st.rerun()
+    with discard_col:
+        if st.button("Discard", key="drafts_discard_btn"):
+            st.session_state["current_draft"] = None
+            st.rerun()
+
+
 def _render_dedup_tab() -> None:
     st.subheader("De-dup detector")
     st.caption(
@@ -1017,6 +1162,8 @@ def _render_sidebar() -> None:
             st.session_state["audit_log"] = []
             st.session_state["dedup_candidates"] = {"origination": [], "fundraising": []}
             st.session_state["query_result"] = None
+            st.session_state["digest_result"] = None
+            st.session_state["current_draft"] = None
             st.session_state["stage_history"] = _seed_stage_history()
             st.success("Reset complete.")
             st.rerun()
@@ -1033,6 +1180,7 @@ def main() -> None:
         fundraising_tab,
         agent_tab,
         digest_tab,
+        drafts_tab,
         dedup_tab,
         analytics_tab,
         query_tab,
@@ -1043,6 +1191,7 @@ def main() -> None:
             "Fundraising",
             "Auto-Update Agent",
             "Daily Digest",
+            "Drafts",
             "De-dup",
             "Pipeline Analytics",
             "Ask the CRM",
@@ -1063,6 +1212,9 @@ def main() -> None:
 
     with digest_tab:
         _render_digest_tab()
+
+    with drafts_tab:
+        _render_drafts_tab()
 
     with dedup_tab:
         _render_dedup_tab()
