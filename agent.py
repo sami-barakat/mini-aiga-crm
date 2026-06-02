@@ -514,6 +514,186 @@ def avg_days_between(
     return {"avg_days": sum(durations) / len(durations), "sample_size": len(durations)}
 
 
+# --- Daily Digest (UC-X-03 / F-X-6) ----------------------------------------
+#
+# Deterministic computation (pure pandas) finds the overdue / stale records,
+# then Claude writes a morning-briefing narrative over those exact lists.
+# Numbers don't depend on the LLM; only the tone does.
+
+
+def _try_iso(d: Any) -> date | None:
+    s = str(d or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def find_overdue_followups(
+    orig_df: pd.DataFrame,
+    fund_df: pd.DataFrame,
+    lead_filter: str | None = None,
+    today: date | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Records whose Follow Up Date is in the past.
+
+    Returns {"origination": [...], "fundraising": [...]}, each sorted by
+    days_overdue descending. If lead_filter is set, only rows whose Lead
+    matches (case-insensitive) are included.
+    """
+    today = today or date.today()
+    lead_norm = lead_filter.strip().lower() if lead_filter else None
+
+    out: dict[str, list[dict[str, Any]]] = {"origination": [], "fundraising": []}
+
+    for _, r in orig_df.iterrows():
+        if lead_norm and str(r["Lead"]).strip().lower() != lead_norm:
+            continue
+        fu = _try_iso(r["Follow Up Date"])
+        if not fu or fu >= today:
+            continue
+        out["origination"].append(
+            {
+                "name": str(r["Organization Name"]),
+                "lead": str(r["Lead"]),
+                "status": str(r["Current Status"]),
+                "follow_up": fu.isoformat(),
+                "days_overdue": (today - fu).days,
+                "contact": str(r["Contact Name"]),
+            }
+        )
+
+    for _, r in fund_df.iterrows():
+        if lead_norm and str(r["Lead"]).strip().lower() != lead_norm:
+            continue
+        fu = _try_iso(r["Follow Up Date"])
+        if not fu or fu >= today:
+            continue
+        out["fundraising"].append(
+            {
+                "lp": str(r["LP"]),
+                "contact": str(r["Contact"]),
+                "lead": str(r["Lead"]),
+                "tier": str(r["Tier"]),
+                "status": str(r["Status - Fund II"]),
+                "follow_up": fu.isoformat(),
+                "days_overdue": (today - fu).days,
+            }
+        )
+
+    out["origination"].sort(key=lambda x: -x["days_overdue"])
+    out["fundraising"].sort(key=lambda x: -x["days_overdue"])
+    return out
+
+
+def find_stale_tier1(
+    fund_df: pd.DataFrame,
+    days_threshold: int = 60,
+    lead_filter: str | None = None,
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """Tier-1 LP contacts whose Last Contact is older than the threshold.
+
+    No status exclusions: a Tier-1 LP marked Passed/Reconnect is still
+    useful to surface as a "circle back" reminder.
+    """
+    today = today or date.today()
+    lead_norm = lead_filter.strip().lower() if lead_filter else None
+    cutoff = today
+
+    out: list[dict[str, Any]] = []
+    for _, r in fund_df.iterrows():
+        if str(r["Tier"]).strip() != "1":
+            continue
+        if lead_norm and str(r["Lead"]).strip().lower() != lead_norm:
+            continue
+        last = _try_iso(r["Last Contact"])
+        if last is None:
+            continue
+        days = (cutoff - last).days
+        if days < days_threshold:
+            continue
+        out.append(
+            {
+                "lp": str(r["LP"]),
+                "contact": str(r["Contact"]),
+                "lead": str(r["Lead"]),
+                "status": str(r["Status - Fund II"]),
+                "last_contact": last.isoformat(),
+                "days_since_contact": days,
+            }
+        )
+
+    out.sort(key=lambda x: -x["days_since_contact"])
+    return out
+
+
+def generate_digest(
+    lead_name: str | None,
+    overdue: dict[str, list[dict[str, Any]]],
+    stale_tier1: list[dict[str, Any]],
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Claude writes a morning briefing over the precomputed lists.
+
+    Returns {headline, summary, action_items: [str]} or {"error": ...}.
+    Claude only narrates — it does not invent or reorder rows.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return {"error": "ANTHROPIC_API_KEY is not set in the environment."}
+
+    today = today or date.today()
+    scope = lead_name if lead_name else "the team"
+    payload = {
+        "today": today.isoformat(),
+        "scope": scope,
+        "overdue_followups_origination": overdue.get("origination", []),
+        "overdue_followups_fundraising": overdue.get("fundraising", []),
+        "stale_tier1_lps": stale_tier1,
+    }
+
+    system = f"""You are writing a short morning briefing for {scope} at a fund (Aiga Capital Partners). Today is {today.isoformat()}.
+
+You receive a JSON payload of records that are objectively overdue or stale (computed deterministically — these counts are correct, do not recompute). Write a calm, factual executive briefing.
+
+Respond with ONLY a single JSON object — no prose, no markdown fences:
+
+{{
+  "headline": string,            // one short line, e.g. "3 follow-ups overdue, 1 Tier 1 LP stale"
+  "summary": string,             // 2-3 sentences, plain English, conversational but professional
+  "action_items": [string]       // up to 6 short imperative sentences, most urgent first
+}}
+
+Rules:
+- Only reference records that appear in the payload. Do NOT invent names.
+- Use the person's first name in the greeting if the scope is a single name.
+- If both lists are empty, congratulate them on a clean inbox and return an empty action_items list.
+- Keep action items concrete: name the record + the action (e.g. "Call Summit Pension — 179 days since last contact").
+- Do not restate the numbers in both headline and summary; vary the framing.
+"""
+
+    try:
+        client = anthropic.Anthropic()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1024,
+            system=system,
+            messages=[{"role": "user", "content": json.dumps(payload, indent=2)}],
+        )
+        raw_text = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+        return _parse_response(raw_text)
+    except json.JSONDecodeError as e:
+        return {"error": f"Claude did not return valid JSON: {e}"}
+    except anthropic.APIError as e:
+        return {"error": f"Anthropic API error: {e}"}
+    except Exception as e:
+        return {"error": f"Unexpected error: {e}"}
+
+
 if __name__ == "__main__":
     # Smoke test: load CSVs directly (bypassing Streamlit) and run one prompt.
     from pathlib import Path

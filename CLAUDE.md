@@ -70,6 +70,15 @@ Every status change must be timestamped and retained so we can answer questions 
 - **Demo seed:** 4 origination + 3 fundraising records get rich multi-step histories (see `DEEP_SEED_ORIGINATION` / `DEEP_SEED_FUNDRAISING` in `app.py`); every other row gets a single starter entry from current state. Reset re-seeds.
 - **Pipeline Analytics tab:** domain picker, headline `st.metric`s, bar chart of avg time-in-stage (pipeline-ordered), conversion-rate table, stage-transition explorer (any two stages), per-record timeline.
 
+## Daily Digest (UC-X-03 / F-X-6)
+Morning briefing for a Lead (or "All"): what's overdue, who's gone cold. Same pattern as analytics — **deterministic math first, Claude narrates over the precomputed lists.** The numbers do not depend on the LLM; only the prose does.
+
+- **Deterministic (pure pandas in `agent.py`):**
+  - `find_overdue_followups(orig_df, fund_df, lead_filter=None, today=None)` → `{"origination": [...], "fundraising": [...]}`. Rows whose `Follow Up Date` is in the past; sorted by `days_overdue` desc.
+  - `find_stale_tier1(fund_df, days_threshold=60, lead_filter=None, today=None)` → list of Tier-1 LPs whose `Last Contact` is older than the threshold. No status exclusions — a Passed/Reconnect LP is still a useful "circle back" reminder.
+- **Claude narration:** `generate_digest(lead_name, overdue, stale_tier1, today=None)` → `{headline, summary, action_items: [str]}` or `{"error": ...}`. The Claude prompt is locked down: "do not invent records; only reference names that appear in the input."
+- **Daily Digest tab UI:** scope dropdown (each unique `Lead` + "All"), stale-threshold slider (default 60 days), Generate button. Renders the headline, summary, and action items, then exposes the source rows in two collapsed expanders ("trust but verify").
+
 ## Out of scope — do NOT build
 - Real Gmail / Calendar / Drive integration, or any OAuth.
 - A real Airtable backend (sample CSVs only).

@@ -637,6 +637,119 @@ def _render_analytics_tab() -> None:
     st.dataframe(pd.DataFrame(timeline_rows), use_container_width=True, hide_index=True)
 
 
+def _all_leads() -> list[str]:
+    leads = set()
+    for col_df, col in (
+        (st.session_state["origination"], "Lead"),
+        (st.session_state["fundraising"], "Lead"),
+    ):
+        for v in col_df[col].tolist():
+            v = str(v).strip()
+            if v:
+                leads.add(v)
+    return sorted(leads)
+
+
+def _render_digest_tab() -> None:
+    st.subheader("Daily Digest")
+    st.caption(
+        "Deterministic: overdue follow-ups and stale Tier-1 contacts are computed "
+        "from the data. Claude only writes the narrative — it cannot invent records."
+    )
+
+    st.session_state.setdefault("digest_result", None)
+
+    leads = ["All"] + _all_leads()
+    cols = st.columns([2, 2, 1])
+    with cols[0]:
+        lead_choice = st.selectbox("Scope", options=leads, key="digest_lead")
+    with cols[1]:
+        threshold = st.slider(
+            "Tier-1 stale threshold (days)", min_value=14, max_value=180, value=60, step=7
+        )
+    with cols[2]:
+        st.write("")
+        st.write("")
+        generate_clicked = st.button("Generate", type="primary", key="digest_generate")
+
+    if generate_clicked:
+        lead_filter = None if lead_choice == "All" else lead_choice
+        overdue = agent.find_overdue_followups(
+            st.session_state["origination"],
+            st.session_state["fundraising"],
+            lead_filter=lead_filter,
+        )
+        stale = agent.find_stale_tier1(
+            st.session_state["fundraising"],
+            days_threshold=threshold,
+            lead_filter=lead_filter,
+        )
+        with st.spinner("Asking Claude to write the briefing..."):
+            narrative = agent.generate_digest(
+                lead_filter, overdue, stale
+            )
+        st.session_state["digest_result"] = {
+            "lead": lead_choice,
+            "overdue": overdue,
+            "stale": stale,
+            "narrative": narrative,
+        }
+
+    result = st.session_state["digest_result"]
+    if not result:
+        st.info("Pick a scope and click Generate.")
+        return
+
+    st.divider()
+    narrative = result["narrative"]
+    if "error" in narrative:
+        st.error(narrative["error"])
+    else:
+        st.markdown(f"### {narrative.get('headline', '')}")
+        st.markdown(narrative.get("summary", ""))
+        action_items = narrative.get("action_items") or []
+        if action_items:
+            st.markdown("**Action items**")
+            for item in action_items:
+                st.markdown(f"- {item}")
+
+    st.divider()
+    st.caption(
+        "Source data Claude was shown (trust-but-verify). The narrative above must "
+        "only reference names that appear in these tables."
+    )
+
+    overdue = result["overdue"]
+    total_overdue = len(overdue["origination"]) + len(overdue["fundraising"])
+    with st.expander(f"Overdue follow-ups ({total_overdue})", expanded=total_overdue > 0):
+        if overdue["origination"]:
+            st.markdown("**Origination**")
+            st.dataframe(
+                pd.DataFrame(overdue["origination"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+        if overdue["fundraising"]:
+            st.markdown("**Fundraising**")
+            st.dataframe(
+                pd.DataFrame(overdue["fundraising"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+        if total_overdue == 0:
+            st.caption("None.")
+
+    with st.expander(f"Stale Tier-1 LPs ({len(result['stale'])})", expanded=len(result["stale"]) > 0):
+        if result["stale"]:
+            st.dataframe(
+                pd.DataFrame(result["stale"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.caption("None.")
+
+
 def _render_audit_tab() -> None:
     st.subheader("Audit Log")
     log = st.session_state.get("audit_log", [])
@@ -919,6 +1032,7 @@ def main() -> None:
         origination_tab,
         fundraising_tab,
         agent_tab,
+        digest_tab,
         dedup_tab,
         analytics_tab,
         query_tab,
@@ -928,6 +1042,7 @@ def main() -> None:
             "Origination",
             "Fundraising",
             "Auto-Update Agent",
+            "Daily Digest",
             "De-dup",
             "Pipeline Analytics",
             "Ask the CRM",
@@ -945,6 +1060,9 @@ def main() -> None:
 
     with agent_tab:
         _render_agent_tab()
+
+    with digest_tab:
+        _render_digest_tab()
 
     with dedup_tab:
         _render_dedup_tab()
