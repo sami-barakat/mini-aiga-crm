@@ -56,6 +56,20 @@ When I ask for a feature: implement it the simplest way that works, put any AI/l
 - [ ] Autonomy toggle (draft vs. auto) to illustrate the SOW's autonomy-level concept.
 - [ ] Handle the "NEW"/unmatched-sender case by proposing a new record.
 
+## Stage history + analytics (F-O-5, F-F-5)
+Every status change must be timestamped and retained so we can answer questions like "average time from Lead Pipeline to IC1" and "IC1 → IC2 conversion rate."
+
+- **Storage:** `st.session_state["stage_history"]` — a dict keyed by `(record_type, record_name)`; each value is a chronological list of `{"status": str, "date": "YYYY-MM-DD"}`. NOT stored in DataFrame cells.
+- **Invariant:** the last entry's status always equals the record's current `Current Status` / `Status - Fund II`. Seeder enforces it; `_apply_proposal` preserves it.
+- **The only mutation point:** when an approved proposal changes a record's status, `_apply_proposal` appends one entry to `stage_history[(record_type, name)]`.
+- **Analytics live in `agent.py`** and are pure pandas — no Claude calls. The exact pipeline math shouldn't depend on an LLM:
+  - `avg_days_per_stage(history, table_type)` → `{stage: avg_days}` (closed durations only; the currently-active last entry doesn't contribute).
+  - `stage_conversion_rates(history, table_type)` → list of `{from_stage, to_stage, reached_from, reached_to, rate}` for each adjacent pair in the linear pipeline.
+  - `avg_days_between(history, table_type, from_stage, to_stage)` → `{avg_days, sample_size}`.
+- **Linear pipelines** in `agent.py` (`ORIGINATION_PIPELINE`, `FUNDRAISING_PIPELINE`) define adjacency for conversion rates. Terminal/exit statuses (Aiga Pass, Developer Pass, Passed/*, Unresponsive, Non-Target, DO NOT CONTACT) are excluded — outcomes, not pipeline steps.
+- **Demo seed:** 4 origination + 3 fundraising records get rich multi-step histories (see `DEEP_SEED_ORIGINATION` / `DEEP_SEED_FUNDRAISING` in `app.py`); every other row gets a single starter entry from current state. Reset re-seeds.
+- **Pipeline Analytics tab:** domain picker, headline `st.metric`s, bar chart of avg time-in-stage (pipeline-ordered), conversion-rate table, stage-transition explorer (any two stages), per-record timeline.
+
 ## Out of scope — do NOT build
 - Real Gmail / Calendar / Drive integration, or any OAuth.
 - A real Airtable backend (sample CSVs only).

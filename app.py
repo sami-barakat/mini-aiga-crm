@@ -1,6 +1,6 @@
 """Streamlit UI for the Mini Aiga CRM prototype."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -22,11 +22,100 @@ FOLLOWUP_COL = "Follow Up Date"
 NOTES_COL = "Notes"
 
 
+# --- Stage-history seed data ----------------------------------------------
+# Sample multi-step histories so the Pipeline Analytics view isn't empty at
+# demo time. The LAST entry of each list must equal the row's current status
+# (the invariant _apply_proposal preserves). Every other row gets a single
+# starter entry inferred from current state.
+
+DEEP_SEED_ORIGINATION: dict[str, list[tuple[str, str]]] = {
+    "BluEarth Renewables": [
+        ("Lead Pipeline", "2026-03-20"),
+        ("Heads Up",      "2026-04-22"),
+        ("IC1",           "2026-05-10"),
+    ],
+    "Cascade Wind Partners": [
+        ("Lead Pipeline", "2026-02-25"),
+        ("Heads Up",      "2026-03-25"),
+        ("IC1",           "2026-04-25"),
+        ("IC2",           "2026-05-25"),
+    ],
+    "Sunwave Power": [
+        ("Pending Response", "2026-04-15"),
+        ("Screening",        "2026-05-01"),
+        ("Lead Pipeline",    "2026-05-18"),
+    ],
+    "EVolve Mobility": [
+        ("Screening",      "2025-11-05"),
+        ("IC1",            "2025-12-10"),
+        ("Developer Pass", "2026-01-20"),
+    ],
+}
+
+DEEP_SEED_FUNDRAISING: dict[str, list[tuple[str, str]]] = {
+    "Maple Family Office": [
+        ("Initial Contact – Shared Teaser Deck", "2026-02-15"),
+        ("Initial Contact – Shared Both Decks",  "2026-03-05"),
+        ("Scheduled Initial Meeting",            "2026-04-01"),
+        ("2nd+ Meeting",                         "2026-04-25"),
+        ("RFP Process/Submitted",                "2026-05-22"),
+    ],
+    "Cornerstone Endowment": [
+        ("Initial Contact – Shared Teaser Deck", "2025-11-20"),
+        ("Scheduled Initial Meeting",            "2025-12-15"),
+        ("2nd+ Meeting",                         "2026-01-20"),
+        ("Passed/Follow Up 2nd Close",           "2026-02-10"),
+    ],
+    "Summit Pension": [
+        ("Initial Contact – Shared Teaser Deck", "2025-10-15"),
+        ("Scheduled Initial Meeting",            "2025-11-10"),
+        ("Passed/Reconnect Fund III",            "2025-12-05"),
+    ],
+}
+
+
+def _seed_stage_history() -> dict[tuple[str, str], list[dict[str, str]]]:
+    """Build initial stage_history from current DataFrames + deep seed rows."""
+    today_iso = datetime.now().date().isoformat()
+    history: dict[tuple[str, str], list[dict[str, str]]] = {}
+
+    for _, row in st.session_state["origination"].iterrows():
+        name = str(row[ORIG_NAME_COL])
+        if name in DEEP_SEED_ORIGINATION:
+            history[("origination", name)] = [
+                {"status": s, "date": d} for s, d in DEEP_SEED_ORIGINATION[name]
+            ]
+        else:
+            seed_date = str(row[ORIG_LAST_CONTACT_COL]).strip() or today_iso
+            history[("origination", name)] = [
+                {"status": str(row[ORIG_STATUS_COL]), "date": seed_date}
+            ]
+
+    for _, row in st.session_state["fundraising"].iterrows():
+        name = str(row[FUND_NAME_COL])
+        # Fundraising has multi-contact rows under the same LP — dedupe by name
+        if ("fundraising", name) in history:
+            continue
+        if name in DEEP_SEED_FUNDRAISING:
+            history[("fundraising", name)] = [
+                {"status": s, "date": d} for s, d in DEEP_SEED_FUNDRAISING[name]
+            ]
+        else:
+            seed_date = str(row[FUND_LAST_CONTACT_COL]).strip() or today_iso
+            history[("fundraising", name)] = [
+                {"status": str(row[FUND_STATUS_COL]), "date": seed_date}
+            ]
+
+    return history
+
+
 def _ensure_state() -> None:
     data.load_csvs_into_session()
     st.session_state.setdefault("pending_proposal", None)
     st.session_state.setdefault("audit_log", [])
     st.session_state.setdefault("dedup_candidates", {"origination": [], "fundraising": []})
+    if "stage_history" not in st.session_state:
+        st.session_state["stage_history"] = _seed_stage_history()
 
 
 def _find_row_index(df: pd.DataFrame, name_col: str, name: str) -> int | None:
@@ -76,6 +165,12 @@ def _apply_proposal(proposal: dict[str, Any]) -> dict[str, Any] | None:
         if before != new_status:
             df.at[idx, status_col] = new_status
             changes[status_col] = {"before": before, "after": new_status}
+            # Stage history: append only when the status actually changed.
+            history_key = (record_type, name)
+            st.session_state["stage_history"].setdefault(history_key, [])
+            st.session_state["stage_history"][history_key].append(
+                {"status": new_status, "date": today_iso}
+            )
 
     # Follow-up date
     new_followup = proposal.get("proposed_followup_date")
@@ -364,6 +459,184 @@ def _render_query_tab() -> None:
     st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
 
+ANALYTICS_DOMAIN_CONFIG = {
+    "origination": {
+        "pipeline": agent.ORIGINATION_PIPELINE,
+        "all_statuses": agent.ORIGINATION_STATUSES,
+        "label": "Origination",
+        "headline_metrics": [
+            ("Avg Lead Pipeline → IC1", "Lead Pipeline", "IC1", "days"),
+            ("Heads Up → IC1 conversion", "Heads Up", "IC1", "rate"),
+            ("IC1 → IC2 conversion", "IC1", "IC2", "rate"),
+        ],
+    },
+    "fundraising": {
+        "pipeline": agent.FUNDRAISING_PIPELINE,
+        "all_statuses": agent.FUNDRAISING_STATUSES,
+        "label": "Fundraising",
+        "headline_metrics": [
+            (
+                "Avg Initial Contact → Scheduled Mtg",
+                "Initial Contact – Shared Teaser Deck",
+                "Scheduled Initial Meeting",
+                "days",
+            ),
+            (
+                "Scheduled Mtg → 2nd+ Meeting",
+                "Scheduled Initial Meeting",
+                "2nd+ Meeting",
+                "rate",
+            ),
+            (
+                "2nd+ Meeting → RFP Submitted",
+                "2nd+ Meeting",
+                "RFP Process/Submitted",
+                "rate",
+            ),
+        ],
+    },
+}
+
+
+def _conversion_rate(rates: list[dict[str, Any]], from_stage: str, to_stage: str) -> float | None:
+    for r in rates:
+        if r["from_stage"] == from_stage and r["to_stage"] == to_stage:
+            return r["rate"]
+    return None
+
+
+def _days_between(history, table_type: str, from_stage: str, to_stage: str) -> float | None:
+    return agent.avg_days_between(history, table_type, from_stage, to_stage)["avg_days"]
+
+
+def _render_analytics_tab() -> None:
+    st.subheader("Pipeline Analytics")
+    st.caption(
+        "Stage history is retained for every status change. Numbers below are pure "
+        "pandas — no LLM in the loop."
+    )
+
+    domain = st.radio(
+        "Domain",
+        options=["origination", "fundraising"],
+        horizontal=True,
+        format_func=lambda v: ANALYTICS_DOMAIN_CONFIG[v]["label"],
+        key="analytics_domain",
+    )
+    cfg = ANALYTICS_DOMAIN_CONFIG[domain]
+    history = st.session_state["stage_history"]
+
+    # Headline metrics
+    avg_stage = agent.avg_days_per_stage(history, domain)
+    conv_rates = agent.stage_conversion_rates(history, domain)
+
+    metric_cols = st.columns(len(cfg["headline_metrics"]))
+    for col, (label, from_s, to_s, kind) in zip(metric_cols, cfg["headline_metrics"]):
+        with col:
+            if kind == "days":
+                v = _days_between(history, domain, from_s, to_s)
+                st.metric(label, "—" if v is None else f"{v:.0f} days")
+            else:
+                v = _conversion_rate(conv_rates, from_s, to_s)
+                st.metric(label, "—" if v is None else f"{v:.0%}")
+
+    st.divider()
+
+    # Avg time-in-stage bar chart, in pipeline order
+    st.markdown("**Average time spent in each stage** (closed durations only)")
+    pipeline = cfg["pipeline"]
+    ordered = [(stage, avg_stage.get(stage)) for stage in pipeline]
+    bar_data = pd.DataFrame(
+        {"avg days": [v for _, v in ordered]},
+        index=[stage for stage, _ in ordered],
+    )
+    if bar_data["avg days"].fillna(0).sum() == 0:
+        st.info("No closed stage durations yet — approve a status change to populate.")
+    else:
+        st.bar_chart(bar_data)
+
+    st.divider()
+
+    # Conversion rates table
+    st.markdown("**Stage-to-stage conversion**")
+    conv_rows = []
+    for r in conv_rates:
+        conv_rows.append(
+            {
+                "From": r["from_stage"],
+                "To": r["to_stage"],
+                "Reached from": r["reached_from"],
+                "Reached to": r["reached_to"],
+                "Rate": "—" if r["rate"] is None else f"{r['rate']:.0%}",
+            }
+        )
+    st.dataframe(pd.DataFrame(conv_rows), use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # Stage transition explorer (any two stages, any direction)
+    st.markdown("**Stage transition explorer**")
+    explorer_cols = st.columns(2)
+    with explorer_cols[0]:
+        from_stage = st.selectbox(
+            "From stage",
+            options=cfg["all_statuses"],
+            key=f"explorer_from_{domain}",
+        )
+    with explorer_cols[1]:
+        to_stage = st.selectbox(
+            "To stage",
+            options=cfg["all_statuses"],
+            index=min(1, len(cfg["all_statuses"]) - 1),
+            key=f"explorer_to_{domain}",
+        )
+    explorer = agent.avg_days_between(history, domain, from_stage, to_stage)
+    if explorer["sample_size"] == 0:
+        st.caption(f"No records have gone {from_stage!r} → {to_stage!r}.")
+    else:
+        st.caption(
+            f"Average **{explorer['avg_days']:.1f} days** "
+            f"across {explorer['sample_size']} record(s)."
+        )
+
+    st.divider()
+
+    # Per-record timeline
+    st.markdown("**Record timeline**")
+    domain_records = sorted(
+        name for (rtype, name) in history.keys() if rtype == domain
+    )
+    if not domain_records:
+        st.info("No records in history yet.")
+        return
+    chosen = st.selectbox(
+        "Record",
+        options=domain_records,
+        key=f"timeline_record_{domain}",
+    )
+    entries = history.get((domain, chosen), [])
+    if not entries:
+        st.caption("No history entries.")
+        return
+    timeline_rows = []
+    for i, entry in enumerate(entries):
+        if i == 0:
+            days = "—"
+        else:
+            try:
+                d = (
+                    date.fromisoformat(entry["date"])
+                    - date.fromisoformat(entries[i - 1]["date"])
+                ).days
+                days = f"{d} days"
+            except ValueError:
+                days = "—"
+        timeline_rows.append(
+            {"Step": i + 1, "Status": entry["status"], "Date": entry["date"], "Days from previous": days}
+        )
+    st.dataframe(pd.DataFrame(timeline_rows), use_container_width=True, hide_index=True)
+
+
 def _render_audit_tab() -> None:
     st.subheader("Audit Log")
     log = st.session_state.get("audit_log", [])
@@ -631,6 +904,7 @@ def _render_sidebar() -> None:
             st.session_state["audit_log"] = []
             st.session_state["dedup_candidates"] = {"origination": [], "fundraising": []}
             st.session_state["query_result"] = None
+            st.session_state["stage_history"] = _seed_stage_history()
             st.success("Reset complete.")
             st.rerun()
 
@@ -646,6 +920,7 @@ def main() -> None:
         fundraising_tab,
         agent_tab,
         dedup_tab,
+        analytics_tab,
         query_tab,
         audit_tab,
     ) = st.tabs(
@@ -654,6 +929,7 @@ def main() -> None:
             "Fundraising",
             "Auto-Update Agent",
             "De-dup",
+            "Pipeline Analytics",
             "Ask the CRM",
             "Audit Log",
         ]
@@ -672,6 +948,9 @@ def main() -> None:
 
     with dedup_tab:
         _render_dedup_tab()
+
+    with analytics_tab:
+        _render_analytics_tab()
 
     with query_tab:
         _render_query_tab()

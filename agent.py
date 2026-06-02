@@ -368,6 +368,152 @@ Fundraising records:
         return {"error": f"Unexpected error: {e}"}
 
 
+# --- Pipeline analytics (pure pandas, NO Claude calls) --------------------
+#
+# Linear progressions used for stage-to-stage conversion rates. Terminal /
+# exit statuses (Aiga Pass, Developer Pass, Unresponsive, Non-Target,
+# DO NOT CONTACT, Passed/*) are intentionally excluded — they're outcomes,
+# not pipeline steps.
+
+ORIGINATION_PIPELINE = [
+    "Pending Response",
+    "Screening",
+    "Lead Pipeline",
+    "Heads Up",
+    "IC1",
+    "IC2",
+    "IC3",
+    "IC4",
+    "PFO",
+    "Closed Investment",
+]
+
+FUNDRAISING_PIPELINE = [
+    "Initial Contact – Shared Teaser Deck",
+    "Initial Contact – Shared Both Decks",
+    "Scheduled Initial Meeting",
+    "2nd+ Meeting",
+    "RFP Process/Submitted",
+    "IC Approval Received",
+]
+
+
+def _pipeline_for(table_type: str) -> list[str]:
+    if table_type == "origination":
+        return ORIGINATION_PIPELINE
+    if table_type == "fundraising":
+        return FUNDRAISING_PIPELINE
+    raise ValueError(f"Unknown table_type: {table_type!r}")
+
+
+def _histories_for_type(
+    history: dict[tuple[str, str], list[dict[str, str]]], table_type: str
+) -> list[list[dict[str, str]]]:
+    """Return the inner stage-list for every record of the given type."""
+    if table_type not in ("origination", "fundraising"):
+        raise ValueError(f"Unknown table_type: {table_type!r}")
+    return [entries for (rtype, _name), entries in history.items() if rtype == table_type]
+
+
+def _parse_iso(d: str):
+    return date.fromisoformat(d)
+
+
+def avg_days_per_stage(
+    history: dict[tuple[str, str], list[dict[str, str]]], table_type: str
+) -> dict[str, float]:
+    """Average CLOSED days each record spent in a stage.
+
+    A record's current (last) stage isn't counted — we don't know how long
+    they'll stay there. Stages with no closed observations are omitted.
+    """
+    totals: dict[str, list[int]] = {}
+    for entries in _histories_for_type(history, table_type):
+        for i in range(len(entries) - 1):
+            stage = entries[i]["status"]
+            try:
+                duration = (
+                    _parse_iso(entries[i + 1]["date"]) - _parse_iso(entries[i]["date"])
+                ).days
+            except ValueError:
+                continue
+            if duration < 0:
+                continue
+            totals.setdefault(stage, []).append(duration)
+    return {stage: sum(samples) / len(samples) for stage, samples in totals.items()}
+
+
+def stage_conversion_rates(
+    history: dict[tuple[str, str], list[dict[str, str]]], table_type: str
+) -> list[dict[str, Any]]:
+    """For each adjacent transition in the linear pipeline, what fraction of
+    records that reached the from-stage went on to reach the to-stage.
+
+    Each item: {from_stage, to_stage, reached_from, reached_to, rate}.
+    rate is None if reached_from == 0.
+    """
+    pipeline = _pipeline_for(table_type)
+    histories = _histories_for_type(history, table_type)
+    out: list[dict[str, Any]] = []
+    for i in range(len(pipeline) - 1):
+        from_stage, to_stage = pipeline[i], pipeline[i + 1]
+        reached_from = 0
+        reached_to = 0
+        for entries in histories:
+            statuses = [e["status"] for e in entries]
+            if from_stage not in statuses:
+                continue
+            reached_from += 1
+            first_from = statuses.index(from_stage)
+            if to_stage in statuses[first_from + 1 :]:
+                reached_to += 1
+        rate = (reached_to / reached_from) if reached_from > 0 else None
+        out.append(
+            {
+                "from_stage": from_stage,
+                "to_stage": to_stage,
+                "reached_from": reached_from,
+                "reached_to": reached_to,
+                "rate": rate,
+            }
+        )
+    return out
+
+
+def avg_days_between(
+    history: dict[tuple[str, str], list[dict[str, str]]],
+    table_type: str,
+    from_stage: str,
+    to_stage: str,
+) -> dict[str, Any]:
+    """Mean days between two arbitrary stages, computed over records whose
+    history contains both with from_stage occurring before to_stage."""
+    durations: list[int] = []
+    for entries in _histories_for_type(history, table_type):
+        statuses = [e["status"] for e in entries]
+        if from_stage not in statuses:
+            continue
+        first_from = statuses.index(from_stage)
+        to_index = next(
+            (idx for idx in range(first_from + 1, len(statuses)) if statuses[idx] == to_stage),
+            None,
+        )
+        if to_index is None:
+            continue
+        try:
+            duration = (
+                _parse_iso(entries[to_index]["date"]) - _parse_iso(entries[first_from]["date"])
+            ).days
+        except ValueError:
+            continue
+        if duration < 0:
+            continue
+        durations.append(duration)
+    if not durations:
+        return {"avg_days": None, "sample_size": 0}
+    return {"avg_days": sum(durations) / len(durations), "sample_size": len(durations)}
+
+
 if __name__ == "__main__":
     # Smoke test: load CSVs directly (bypassing Streamlit) and run one prompt.
     from pathlib import Path
