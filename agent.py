@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import date
+from difflib import SequenceMatcher
 from typing import Any
 
 import anthropic
@@ -158,6 +159,140 @@ def propose_update(
     except anthropic.APIError as e:
         return {"error": f"Anthropic API error: {e}"}
     except Exception as e:  # last-resort guard so the UI shows a message
+        return {"error": f"Unexpected error: {e}"}
+
+
+# --- De-dup detector -------------------------------------------------------
+
+DUP_DEFINITE_THRESHOLD = 0.9   # >= this: propose merge with no Claude call
+DUP_CANDIDATE_THRESHOLD = 0.7  # in [0.7, 0.9): ask Claude to judge
+
+
+def _norm(s: str) -> str:
+    return (s or "").strip().lower()
+
+
+def _similarity(a: str, b: str) -> float:
+    return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
+
+
+def _email_domain(email: str) -> str:
+    e = _norm(email)
+    return e.split("@", 1)[1] if "@" in e else ""
+
+
+def find_duplicate_candidates(
+    df: pd.DataFrame, table_type: str
+) -> list[dict[str, Any]]:
+    """Deterministic pairwise scan for likely duplicates.
+
+    Returns a list of {idx_a, idx_b, similarity, needs_claude, reason} dicts.
+    - table_type='origination': pair on org-name similarity, boosted by shared email domain.
+    - table_type='fundraising': pair on (LP, Contact) similarity. A firm with multiple
+      distinct contacts is NOT a duplicate (the schema treats one row = one person).
+    """
+    out: list[dict[str, Any]] = []
+    indices = df.index.tolist()
+    for i_pos, i in enumerate(indices):
+        for j in indices[i_pos + 1 :]:
+            row_a, row_b = df.loc[i], df.loc[j]
+            if table_type == "origination":
+                name_sim = _similarity(row_a["Organization Name"], row_b["Organization Name"])
+                same_domain = (
+                    _email_domain(row_a["Contact Email"])
+                    and _email_domain(row_a["Contact Email"])
+                    == _email_domain(row_b["Contact Email"])
+                )
+                score = max(name_sim, 0.85 if same_domain and name_sim >= 0.4 else 0.0)
+                reason_bits = [f"name {name_sim:.0%}"]
+                if same_domain:
+                    reason_bits.append("same email domain")
+            else:  # fundraising
+                lp_sim = _similarity(row_a["LP"], row_b["LP"])
+                contact_sim = _similarity(row_a["Contact"], row_b["Contact"])
+                # Require BOTH LP and contact to look similar — same firm + different
+                # people is intentional (Barings has 2 contacts), not a dup.
+                if lp_sim < 0.7 or contact_sim < 0.6:
+                    continue
+                score = min(lp_sim, contact_sim + 0.1)
+                reason_bits = [
+                    f"LP name {lp_sim:.0%}",
+                    f"contact name {contact_sim:.0%}",
+                ]
+            if score >= DUP_CANDIDATE_THRESHOLD:
+                out.append(
+                    {
+                        "idx_a": int(i),
+                        "idx_b": int(j),
+                        "similarity": round(score, 3),
+                        "needs_claude": score < DUP_DEFINITE_THRESHOLD,
+                        "reason": ", ".join(reason_bits),
+                    }
+                )
+    out.sort(key=lambda c: -c["similarity"])
+    return out
+
+
+def _format_row_for_judge(row: pd.Series, table_type: str) -> str:
+    if table_type == "origination":
+        return (
+            f"Organization Name: {row['Organization Name']}\n"
+            f"Contact: {row['Contact Name']} <{row['Contact Email']}>\n"
+            f"Status: {row['Current Status']}\n"
+            f"Lead: {row['Lead']}\n"
+            f"Location HQ: {row['Location HQ']}\n"
+            f"Notes: {row['Notes']}"
+        )
+    return (
+        f"LP: {row['LP']}\n"
+        f"Contact: {row['Contact']} ({row['Contact Title']}) <{row['Contact Email']}>\n"
+        f"Status - Fund II: {row['Status - Fund II']}\n"
+        f"Lead: {row['Lead']}\n"
+        f"Notes: {row['Notes']}"
+    )
+
+
+def judge_duplicate(
+    row_a: pd.Series, row_b: pd.Series, table_type: str
+) -> dict[str, Any]:
+    """Ask Claude whether two rows are the same entity. Strict JSON in, out."""
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return {"error": "ANTHROPIC_API_KEY is not set in the environment."}
+
+    name_key = "Organization Name" if table_type == "origination" else "LP"
+    system = f"""You are a CRM data-quality assistant. Decide whether two rows represent the same {table_type} entity.
+
+Respond with ONLY a single JSON object — no prose, no markdown fences:
+
+{{
+  "is_duplicate": boolean,
+  "canonical_name": string,   // exact "{name_key}" of the row to KEEP (the more canonical / formal one); empty string if not a duplicate
+  "reasoning": string         // one sentence
+}}
+
+Rules:
+- For fundraising, a single firm with two different contact people is NOT a duplicate — only flag if it's the SAME person represented twice.
+- canonical_name must exactly match the "{name_key}" value of one of the two rows."""
+
+    user = f"Row A:\n{_format_row_for_judge(row_a, table_type)}\n\nRow B:\n{_format_row_for_judge(row_b, table_type)}"
+
+    try:
+        client = anthropic.Anthropic()
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=512,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+        raw_text = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+        return _parse_response(raw_text)
+    except json.JSONDecodeError as e:
+        return {"error": f"Claude did not return valid JSON: {e}"}
+    except anthropic.APIError as e:
+        return {"error": f"Anthropic API error: {e}"}
+    except Exception as e:
         return {"error": f"Unexpected error: {e}"}
 
 

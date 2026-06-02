@@ -26,6 +26,7 @@ def _ensure_state() -> None:
     data.load_csvs_into_session()
     st.session_state.setdefault("pending_proposal", None)
     st.session_state.setdefault("audit_log", [])
+    st.session_state.setdefault("dedup_candidates", {"origination": [], "fundraising": []})
 
 
 def _find_row_index(df: pd.DataFrame, name_col: str, name: str) -> int | None:
@@ -276,13 +277,246 @@ def _render_audit_tab() -> None:
                 st.json(entry["claude_output"])
 
 
+DEDUP_TABLE_CONFIG = {
+    "origination": {
+        "name_col": ORIG_NAME_COL,
+        "last_contact_col": ORIG_LAST_CONTACT_COL,
+        "session_key": "origination",
+    },
+    "fundraising": {
+        "name_col": FUND_NAME_COL,
+        "last_contact_col": FUND_LAST_CONTACT_COL,
+        "session_key": "fundraising",
+    },
+}
+
+
+def _later_date(a: str, b: str) -> str:
+    """Pick the later ISO date string. Empty/invalid loses."""
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a:
+        return b
+    if not b:
+        return a
+    return max(a, b)  # ISO-8601 strings sort lexicographically
+
+
+def _merge_rows(
+    table_type: str, idx_keep: int, idx_drop: int
+) -> dict[str, Any]:
+    cfg = DEDUP_TABLE_CONFIG[table_type]
+    df = st.session_state[cfg["session_key"]]
+    keep_row = df.loc[idx_keep].copy()
+    drop_row = df.loc[idx_drop].copy()
+
+    before_snapshot = {
+        "kept": keep_row.to_dict(),
+        "dropped": drop_row.to_dict(),
+    }
+
+    # Merge notes
+    notes_keep = (keep_row[NOTES_COL] or "").strip()
+    notes_drop = (drop_row[NOTES_COL] or "").strip()
+    if notes_drop and notes_drop != notes_keep:
+        merged_notes = (
+            f"{notes_keep}\n[merged from \"{drop_row[cfg['name_col']]}\"]: {notes_drop}"
+            if notes_keep
+            else f"[merged from \"{drop_row[cfg['name_col']]}\"]: {notes_drop}"
+        )
+        df.at[idx_keep, NOTES_COL] = merged_notes
+
+    # Take more-recent dates
+    df.at[idx_keep, cfg["last_contact_col"]] = _later_date(
+        str(keep_row[cfg["last_contact_col"]]), str(drop_row[cfg["last_contact_col"]])
+    )
+    df.at[idx_keep, FOLLOWUP_COL] = _later_date(
+        str(keep_row[FOLLOWUP_COL]), str(drop_row[FOLLOWUP_COL])
+    )
+
+    # Drop the duplicate row
+    st.session_state[cfg["session_key"]] = df.drop(index=idx_drop).reset_index(drop=True)
+
+    return {
+        "record_key": str(keep_row[cfg["name_col"]]),
+        "dropped_name": str(drop_row[cfg["name_col"]]),
+        "before": before_snapshot,
+        "after_notes": str(df.at[idx_keep, NOTES_COL])
+        if idx_keep in df.index
+        else None,
+    }
+
+
+def _render_candidate_card(
+    table_type: str, position: int, candidate: dict[str, Any]
+) -> None:
+    cfg = DEDUP_TABLE_CONFIG[table_type]
+    df = st.session_state[cfg["session_key"]]
+    idx_a, idx_b = candidate["idx_a"], candidate["idx_b"]
+
+    # Defensive: rows may have been merged already in this session
+    if idx_a not in df.index or idx_b not in df.index:
+        return
+
+    row_a, row_b = df.loc[idx_a], df.loc[idx_b]
+
+    with st.container(border=True):
+        verdict = candidate.get("verdict")
+        confidence_label = (
+            "**High-confidence duplicate**"
+            if not candidate["needs_claude"]
+            else "**Possible duplicate**"
+        )
+        st.markdown(
+            f"{confidence_label} · similarity **{candidate['similarity']:.0%}** · "
+            f"_{candidate['reason']}_"
+        )
+
+        left, right = st.columns(2)
+        with left:
+            st.markdown(f"**Row A:** `{row_a[cfg['name_col']]}`")
+            if table_type == "origination":
+                st.caption(
+                    f"{row_a['Contact Name']} <{row_a['Contact Email']}> · "
+                    f"{row_a['Current Status']}"
+                )
+            else:
+                st.caption(
+                    f"{row_a['Contact']} <{row_a['Contact Email']}> · "
+                    f"{row_a['Status - Fund II']}"
+                )
+        with right:
+            st.markdown(f"**Row B:** `{row_b[cfg['name_col']]}`")
+            if table_type == "origination":
+                st.caption(
+                    f"{row_b['Contact Name']} <{row_b['Contact Email']}> · "
+                    f"{row_b['Current Status']}"
+                )
+            else:
+                st.caption(
+                    f"{row_b['Contact']} <{row_b['Contact Email']}> · "
+                    f"{row_b['Status - Fund II']}"
+                )
+
+        # Need Claude's verdict in the gray zone before exposing merge buttons
+        if candidate["needs_claude"] and verdict is None:
+            if st.button("Ask Claude", key=f"judge_{table_type}_{position}"):
+                with st.spinner("Asking Claude..."):
+                    candidate["verdict"] = agent.judge_duplicate(row_a, row_b, table_type)
+                st.rerun()
+            return
+
+        # Determine canonical: Claude's pick if available, else the longer name
+        if verdict and not verdict.get("error"):
+            if not verdict.get("is_duplicate", False):
+                st.info(f"Claude says not a duplicate: {verdict.get('reasoning', '')}")
+                if st.button("Dismiss", key=f"dismiss_{table_type}_{position}"):
+                    candidate["dismissed"] = True
+                    st.rerun()
+                return
+            canonical_name = verdict.get("canonical_name") or ""
+            st.caption(f"Claude: {verdict.get('reasoning', '')}")
+        elif verdict and verdict.get("error"):
+            st.error(verdict["error"])
+            return
+        else:
+            canonical_name = ""
+
+        canonical_idx = (
+            idx_a
+            if canonical_name == row_a[cfg["name_col"]]
+            else idx_b
+            if canonical_name == row_b[cfg["name_col"]]
+            else (idx_a if len(str(row_a[cfg["name_col"]])) >= len(str(row_b[cfg["name_col"]])) else idx_b)
+        )
+        drop_idx = idx_b if canonical_idx == idx_a else idx_a
+        canonical_display = df.at[canonical_idx, cfg["name_col"]]
+        drop_display = df.at[drop_idx, cfg["name_col"]]
+
+        merge_col, skip_col, _ = st.columns([2, 1, 3])
+        with merge_col:
+            if st.button(
+                f"Merge into '{canonical_display}'",
+                key=f"merge_{table_type}_{position}",
+                type="primary",
+            ):
+                result = _merge_rows(table_type, canonical_idx, drop_idx)
+                st.session_state["audit_log"].append(
+                    {
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        "input_text": (
+                            f"De-dup merge in {table_type}: "
+                            f"dropped '{result['dropped_name']}' into '{result['record_key']}'"
+                        ),
+                        "claude_output": verdict or {"note": "deterministic high-similarity merge"},
+                        "record_key": result["record_key"],
+                        "changes": {
+                            NOTES_COL: {
+                                "before": result["before"]["kept"].get(NOTES_COL, ""),
+                                "after": result["after_notes"] or "",
+                            },
+                            "dropped_row": {"before": result["dropped_name"], "after": "(removed)"},
+                        },
+                    }
+                )
+                candidate["merged"] = True
+                st.success(f"Merged '{drop_display}' into '{canonical_display}'.")
+                st.rerun()
+        with skip_col:
+            if st.button("Not a dup", key=f"skip_{table_type}_{position}"):
+                candidate["dismissed"] = True
+                st.rerun()
+
+
+def _render_dedup_tab() -> None:
+    st.subheader("De-dup detector")
+    st.caption(
+        "Fuzzy scan flags candidate duplicates. High-similarity pairs are proposed "
+        "directly; gray-zone pairs get a Claude judgment. Nothing merges until you click."
+    )
+
+    table_type = st.radio(
+        "Table to scan",
+        options=["origination", "fundraising"],
+        horizontal=True,
+        format_func=lambda v: "Origination" if v == "origination" else "Fundraising",
+        key="dedup_table_choice",
+    )
+
+    if st.button("Scan", type="primary", key="dedup_scan"):
+        df = st.session_state[DEDUP_TABLE_CONFIG[table_type]["session_key"]]
+        st.session_state["dedup_candidates"][table_type] = agent.find_duplicate_candidates(
+            df, table_type
+        )
+
+    candidates = st.session_state["dedup_candidates"].get(table_type, [])
+    active = [c for c in candidates if not c.get("merged") and not c.get("dismissed")]
+    if not candidates:
+        st.info("Click Scan to look for duplicate candidates.")
+        return
+    if not active:
+        st.success("No remaining candidates. Re-scan if you've made changes.")
+        return
+
+    st.divider()
+    for position, candidate in enumerate(candidates):
+        if candidate.get("merged") or candidate.get("dismissed"):
+            continue
+        _render_candidate_card(table_type, position, candidate)
+
+
 def main() -> None:
     st.set_page_config(page_title="Mini Aiga CRM", layout="wide")
     st.title("Mini Aiga CRM")
     _ensure_state()
 
-    origination_tab, fundraising_tab, agent_tab, audit_tab = st.tabs(
-        ["Origination", "Fundraising", "Auto-Update Agent", "Audit Log"]
+    (
+        origination_tab,
+        fundraising_tab,
+        agent_tab,
+        dedup_tab,
+        audit_tab,
+    ) = st.tabs(
+        ["Origination", "Fundraising", "Auto-Update Agent", "De-dup", "Audit Log"]
     )
 
     with origination_tab:
@@ -295,6 +529,9 @@ def main() -> None:
 
     with agent_tab:
         _render_agent_tab()
+
+    with dedup_tab:
+        _render_dedup_tab()
 
     with audit_tab:
         _render_audit_tab()
