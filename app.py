@@ -5,9 +5,12 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
 
-import agent
-import data
+load_dotenv()
+
+import agent  # noqa: E402  — imported after load_dotenv so the SDK sees the key
+import data  # noqa: E402
 
 ORIG_NAME_COL = "Organization Name"
 ORIG_STATUS_COL = "Current Status"

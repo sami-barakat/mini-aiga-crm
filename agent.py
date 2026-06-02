@@ -165,6 +165,9 @@ if __name__ == "__main__":
     # Smoke test: load CSVs directly (bypassing Streamlit) and run one prompt.
     from pathlib import Path
 
+    from dotenv import load_dotenv
+
+    load_dotenv()
     here = Path(__file__).parent
     orig = pd.read_csv(here / "origination_sample.csv").fillna("")
     fund = pd.read_csv(here / "fundraising_sample.csv").fillna("")
